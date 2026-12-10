@@ -1,0 +1,140 @@
+diff --git a/include/aurora/gfx.h b/include/aurora/gfx.h
+--- a/include/aurora/gfx.h
++++ b/include/aurora/gfx.h
+@@ -41,6 +41,17 @@
+ void aurora_get_present_timing(uint64_t* presents, uint64_t* acquireNs, uint64_t* presentNs);
+ // The present mode the primary target is configured with (WGPUPresentMode; 0 before the first)
+ uint32_t aurora_get_present_mode();
++#ifdef __ANDROID__
++typedef struct {
++  uint64_t frameSlotNs;
++  uint64_t stagingNs;
++  uint64_t endDrainNs;
++  uint64_t submitNs;
++  uint64_t submissions;
++} AuroraFrameTiming;
++
++AuroraFrameTiming aurora_get_frame_timing(void);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -1,5 +1,11 @@
+ #include <aurora/aurora.h>
+ #include <aurora/time.hpp>
++
++#if defined(__ANDROID__) && defined(AURORA_ENABLE_GX)
++#include <aurora/gfx.h>
++#include <atomic>
++#include <chrono>
++#endif
+ 
+ #ifdef AURORA_ENABLE_GX
+ #include "gfx/resources.hpp"
+@@ -291,10 +297,33 @@
+   return true;
+ }
+ 
++#if defined(__ANDROID__) && defined(AURORA_ENABLE_GX)
++namespace {
++using FrameTimingClock = std::chrono::steady_clock;
++std::atomic<uint64_t> s_endDrainNs{0}, s_submitNs{0}, s_submissions{0};
++
++uint64_t elapsed_ns(FrameTimingClock::time_point start) {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(FrameTimingClock::now() - start).count();
++}
++}
++
++void get_end_frame_timing(AuroraFrameTiming& timing) {
++  timing.endDrainNs = s_endDrainNs.load(std::memory_order_relaxed);
++  timing.submitNs = s_submitNs.load(std::memory_order_relaxed);
++  timing.submissions = s_submissions.load(std::memory_order_relaxed);
++}
++#endif
++
+ void end_frame() noexcept {
+   ZoneScoped;
+ #ifdef AURORA_ENABLE_GX
++#ifdef __ANDROID__
++  const auto drainStart = FrameTimingClock::now();
++#endif
+   gx::fifo::drain();
++#ifdef __ANDROID__
++  s_endDrainNs.fetch_add(elapsed_ns(drainStart), std::memory_order_relaxed);
++#endif
+   gx::fifo::end_frame();
+   gx::texture::end_frame();
+   gfx::finish();
+@@ -322,7 +351,14 @@
+     const auto commands = encoder.Finish(&cmdBufDescriptor);
+     {
+       ZoneScopedN("Queue Submit");
++#ifdef __ANDROID__
++      const auto submitStart = FrameTimingClock::now();
++#endif
+       g_queue.Submit(1, &commands);
++#ifdef __ANDROID__
++      s_submitNs.fetch_add(elapsed_ns(submitStart), std::memory_order_relaxed);
++      s_submissions.fetch_add(1, std::memory_order_relaxed);
++#endif
+     }
+     for (auto& callback : callbacks) {
+       if (callback) {
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -55,6 +55,9 @@
+ uint64_t g_nextFrameId = 1;
+ render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
+ render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount};
++#ifdef __ANDROID__
++std::atomic<uint64_t> g_frameSlotNs{0}, g_stagingNs{0};
++#endif
+ 
+ struct RuntimeDrawType {
+   std::string label;
+@@ -600,6 +603,9 @@
+   while (true) {
+     if (const auto slot = g_frameSlots.try_acquire()) {
+       const auto waitDuration = PresentClock::now() - waitStart;
++#ifdef __ANDROID__
++      g_frameSlotNs.fetch_add(duration_ns(waitDuration), std::memory_order_relaxed);
++#endif
+       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
+       TracyPlot("aurora: frameSlotWaitMs", waitMs);
+       return *slot;
+@@ -626,7 +632,13 @@
+   ZoneScoped;
+   // pace_frame_start();
+   const size_t frameSlot = acquire_frame_slot();
++#ifdef __ANDROID__
++  const auto stagingStart = PresentClock::now();
++#endif
+   const auto stagingSlot = acquire_mapped_staging_buffer();
++#ifdef __ANDROID__
++  g_stagingNs.fetch_add(duration_ns(PresentClock::now() - stagingStart), std::memory_order_relaxed);
++#endif
+   if (!stagingSlot) {
+     g_frameSlots.release(frameSlot);
+     return false;
+@@ -751,3 +763,17 @@
+ 
+ const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+ float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
++
++#ifdef __ANDROID__
++namespace aurora {
++void get_end_frame_timing(AuroraFrameTiming& timing);
++}
++
++AuroraFrameTiming aurora_get_frame_timing() {
++  AuroraFrameTiming timing{};
++  timing.frameSlotNs = aurora::gfx::g_frameSlotNs.load(std::memory_order_relaxed);
++  timing.stagingNs = aurora::gfx::g_stagingNs.load(std::memory_order_relaxed);
++  aurora::get_end_frame_timing(timing);
++  return timing;
++}
++#endif

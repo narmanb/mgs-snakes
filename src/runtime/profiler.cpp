@@ -433,6 +433,7 @@ struct PerfWindow {
     std::array<unsigned, 4> over{};
     u64 cpuStart = 0, cpuEnd = 0, idleAtLastFrame = 0, auroraWaitAtLastFrame = 0;
     gfx::PerfCounters gfxStart{};
+    AuroraFrameTiming rendererStart{};
 
     void recordFrame(u64 interval) {
         ++histogram[std::min<u64>(interval / kBinTicks, histogram.size() - 1)];
@@ -467,6 +468,7 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     w.idleAtLastFrame = g_idleTb;
     w.auroraWaitAtLastFrame = g_auroraWaitTb;
     w.gfxStart = gfx::perfCounters();
+    w.rendererStart = aurora_get_frame_timing();
     androidperf::resetSamples();
 #endif
 }
@@ -685,6 +687,15 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
          w.percentile(50), w.percentile(90), w.percentile(95), w.percentile(99),
          double(w.longest) * 1000.0 / double(kTbClock), w.over[0], w.over[1], w.over[2], w.over[3],
          acquireMs, presentMs, (unsigned long long)shown);
+    const auto renderer = aurora_get_frame_timing();
+    const auto& start = w.rendererStart;
+    const u64 submits = renderer.submissions - start.submissions;
+    logf("rp5", "Aurora frame slot/staging/end GX drain %.2f/%.2f/%.2f ms/frame, scene queue submit %.2f ms/submit (%llu submits)",
+         double(renderer.frameSlotNs - start.frameSlotNs) / 1e6 / frames,
+         double(renderer.stagingNs - start.stagingNs) / 1e6 / frames,
+         double(renderer.endDrainNs - start.endDrainNs) / 1e6 / frames,
+         submits ? double(renderer.submitNs - start.submitNs) / 1e6 / double(submits) : 0.0,
+         (unsigned long long)submits);
     gfx::logPerfWindow(w.gfxStart, frames);
 #endif
 }
