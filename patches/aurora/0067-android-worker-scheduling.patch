@@ -1,0 +1,127 @@
+diff --git a/lib/thread.cpp b/lib/thread.cpp
+--- a/lib/thread.cpp
++++ b/lib/thread.cpp
+@@ -12,6 +12,14 @@
+ #include <string>
+ #include <utility>
+ #include <vector>
++
++#ifdef __ANDROID__
++#include "logging.hpp"
++#include <cerrno>
++#include <cstdlib>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
+ 
+ #if defined(__linux__)
+ #include <pthread.h>
+@@ -291,7 +299,36 @@
+ 
+   SDL_SetCurrentThreadPriority(to_sdl_priority(options.priority));
+   if (options.affinity == Affinity::SharedCache) {
++#ifdef __ANDROID__
++    const Module log{"aurora::thread"};
++    const char* policy = std::getenv("R2_ANDROID_RENDER_AFFINITY");
++    const std::string_view affinity = policy ? policy : (R2_ANDROID_RP5 ? "scheduler" : "cache");
++    if (affinity != "scheduler") {
++      if (affinity != "cache") log.warn("Unknown affinity policy '{}', using cache", affinity);
++      pin_shared_cache();
++    }
++    const int tid = gettid();
++    const char* priority = std::getenv("R2_ANDROID_RENDER_PRIORITY");
++    errno = 0;
++    const int nice = getpriority(PRIO_PROCESS, tid);
++    if (priority && std::string_view{priority} == "high" && errno == 0 && nice > -4 &&
++        setpriority(PRIO_PROCESS, tid, -4) != 0) {
++      log.warn("{} priority request failed ({})", options.name, errno);
++    }
++    cpu_set_t mask{};
++    std::string cpus;
++    if (get_current_thread_affinity(mask)) {
++      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
++        if (!CPU_ISSET(cpu, &mask)) continue;
++        if (!cpus.empty()) cpus += ',';
++        cpus += std::to_string(cpu);
++      }
++    }
++    log.info("{} tid={}, nice={}, affinity={}, CPUs={}", options.name, tid, getpriority(PRIO_PROCESS, tid),
++             affinity, cpus.empty() ? "unknown" : cpus);
++#else
+     pin_shared_cache();
++#endif
+   }
+ }
+ 
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -25,6 +25,16 @@
+ #include <ranges>
+ #include <variant>
+ #include <thread>
++
++#ifdef __ANDROID__
++#include <cerrno>
++#include <charconv>
++#include <cstdlib>
++#include <cstring>
++#include <pthread.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
+ 
+ #include <SDL3/SDL_iostream.h>
+ #include <absl/container/flat_hash_map.h>
+@@ -1160,6 +1170,19 @@
+   }
+ }
+ 
++#ifdef __ANDROID__
++static int android_worker_option(const char* name, int fallback, int min, int max) {
++  const char* value = std::getenv(name);
++  if (!value) return fallback;
++  int parsed = 0;
++  const char* end = value + std::strlen(value);
++  const auto result = std::from_chars(value, end, parsed);
++  if (result.ec == std::errc{} && result.ptr == end && parsed >= min && parsed <= max) return parsed;
++  Log.warn("Ignoring invalid {} (expected {} through {})", name, min, max);
++  return fallback;
++}
++#endif
++
+ void initialize_pipeline_cache() {
+   g_pipelineCacheBroken = false;
+   g_pipelineCacheWriterStop = false;
+@@ -1171,10 +1194,31 @@
+   } else {
+     g_hasPipelineThread = true;
+     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
++#ifdef __ANDROID__
++    const int workers = android_worker_option("R2_ANDROID_SHADER_WORKERS",
++                                              R2_ANDROID_RP5 ? 2 : int(std::clamp(cores / 2, 1u, 8u)), 1, 8);
++    // -20 retains the inherited priority. Never raise a compiler above its caller.
++    const int niceFloor = android_worker_option("R2_ANDROID_SHADER_NICE", R2_ANDROID_RP5 ? 0 : -20, -20, 19);
++    Log.info("{} pipeline workers, nice floor {}", workers, niceFloor);
++    for (int i = 0; i < workers; ++i) {
++      g_pipelineThreads.emplace_back([niceFloor] {
++        pthread_setname_np(pthread_self(), "Aurora pipeline");
++        const int tid = gettid();
++        errno = 0;
++        const int inherited = getpriority(PRIO_PROCESS, tid);
++        if (errno == 0 && inherited < niceFloor && setpriority(PRIO_PROCESS, tid, niceFloor) != 0) {
++          Log.warn("pipeline worker {} could not lower its priority ({})", tid, errno);
++        }
++        Log.info("pipeline worker tid={}, nice={}", tid, getpriority(PRIO_PROCESS, tid));
++        pipeline_worker();
++      });
++    }
++#else
+     const unsigned workers = std::clamp(cores / 2, 1u, 8u);
+     for (unsigned i = 0; i < workers; ++i) {
+       g_pipelineThreads.emplace_back(pipeline_worker);
+     }
++#endif
+   }
+ 
+   const size_t loadedCount = load_pipeline_cache();
