@@ -31,11 +31,13 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
-      - name: Install Android and host build tools
+        with:
+          packages: platforms;android-35 build-tools;35.0.0 ndk;27.3.13750724
+          log-accepted-android-sdk-licenses: false
+      - name: Install host build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y libzstd-dev zlib1g-dev ninja-build
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
       - name: Build the host recompiler and Android renderer
         run: |
@@ -65,10 +67,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
-      - name: Install the Android SDK and NDK
-        run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+        with:
+          packages: platforms;android-35 build-tools;35.0.0 ndk;27.3.13750724
+          log-accepted-android-sdk-licenses: false
+      - name: Select the Android NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
       - name: Build the host recompiler
         run: |
           cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DR2_HOST_TOOLS_ONLY=ON
