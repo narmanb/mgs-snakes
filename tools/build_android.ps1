@@ -162,8 +162,16 @@ Run $python @("$root/tools/third_party_notices.py", $build, "$stage/assets/THIRD
 
 # manifest (-Env: environment variables SDL sets before the program starts), resources, assets
 $manifest = "$root/android/AndroidManifest.xml"
-if ($Env -or $Debuggable) {
+$manifestPackage = @()
+if ($Env -or $Debuggable -or $RP5) {
     $text = Get-Content -Raw $manifest
+    if ($RP5) {
+        # Keep the test app and its signing key independent of an installed release.
+        $manifestPackage = @("--rename-manifest-package", "io.github.gminustwo.mgssnakes.rp5")
+        $text = $text.Replace('android:label="@string/app_name"', 'android:label="Twin Snakes Recomp RP5"')
+        $text = $text.Replace('android:name=".TwinSnakesRecompActivity"', 'android:name="io.github.gminustwo.mgssnakes.TwinSnakesRecompActivity"')
+        $text = $text.Replace('android:name=".RestartActivity"', 'android:name="io.github.gminustwo.mgssnakes.RestartActivity"')
+    }
     if ($Env) {
         $meta = ($Env -split ';' | Where-Object { $_ -match '^([^=]+)=(.*)$' } | ForEach-Object {
             $key = [Security.SecurityElement]::Escape($Matches[1])
@@ -181,9 +189,10 @@ if ($Env -or $Debuggable) {
     $manifest = "$stage/AndroidManifest.xml"
 }
 Run "$bt/aapt2$exeSuffix" @("compile", "--dir", "$root/android/res", "-o", "$stage/res.zip")
-Run "$bt/aapt2$exeSuffix" @("link", "-o", "$stage/base.apk", "-I", $androidJar, "--manifest", $manifest,
+$aaptArgs = @("link", "-o", "$stage/base.apk", "-I", $androidJar, "--manifest", $manifest,
     "--min-sdk-version", "$minSdk", "--target-sdk-version", "$targetSdk", "--version-code", "$VersionCode",
     "--version-name", $VersionName, "-A", "$stage/assets", "$stage/res.zip")
+Run "$bt/aapt2$exeSuffix" ($aaptArgs + $manifestPackage)
 
 # classes.dex and the library into it (Python's zipfile appends without touching aapt2's entries)
 $zipScript = @'
