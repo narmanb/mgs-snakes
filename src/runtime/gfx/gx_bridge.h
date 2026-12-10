@@ -16,7 +16,7 @@ std::string stats();               // Aurora's per-frame statistics
 struct PerfCounters {
     u64 gxSyncs = 0, gxSyncTb = 0, beginTb = 0;
     u64 efbCopies = 0, xfbCopies = 0, xfbReads = 0, xfbReadTb = 0;
-    u32 pipelines = 0, queued = 0, skipped = 0, uber = 0;
+    u32 gxWakes = 0, pipelines = 0, queued = 0, skipped = 0, uber = 0;
 };
 PerfCounters perfCounters();
 void logPerfWindow(const PerfCounters& start, double frames);

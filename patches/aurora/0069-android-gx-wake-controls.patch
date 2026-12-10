@@ -1,0 +1,107 @@
+diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
+--- a/lib/gx/fifo.cpp
++++ b/lib/gx/fifo.cpp
+@@ -8,6 +8,12 @@
+ #include <cstring>
+ #include <limits>
+ #include <mutex>
++
++#ifdef __ANDROID__
++#include <charconv>
++#include <cstdlib>
++#include <string_view>
++#endif
+ 
+ #include <tracy/Tracy.hpp>
+ 
+@@ -28,6 +34,27 @@
+ // Draws handed to the worker at once: waking it is a system call, too costly for every draw
+ // of a heavy frame (drain() still hands over everything at frame ends and sync points)
+ constexpr uint32_t kDrawBatchSize = 16;
++#ifdef __ANDROID__
++uint32_t sDrawBatchSize = kDrawBatchSize;
++bool sCoalesceDrainWake = false;
++
++void configure_android_fifo(ProcessingMode mode) {
++  sDrawBatchSize = kDrawBatchSize;
++  const char* coalesce = std::getenv("R2_ANDROID_GX_COALESCE_WAKE");
++  sCoalesceDrainWake = coalesce ? std::string_view{coalesce} == "1" : R2_ANDROID_RP5;
++  if (mode != ProcessingMode::Thread) return;
++  if (const char* batch = std::getenv("R2_ANDROID_GX_DRAW_BATCH")) {
++    const auto end = batch + std::strlen(batch);
++    uint32_t draws = 0;
++    const auto result = std::from_chars(batch, end, draws);
++    if (result.ec == std::errc{} && result.ptr == end && draws >= 1 && draws <= 64)
++      sDrawBatchSize = draws;
++    else
++      Log.warn("Ignoring R2_ANDROID_GX_DRAW_BATCH (expected 1 through 64)");
++  }
++  Log.info("GX draw batch {}, coalesce drain wake {}", sDrawBatchSize, sCoalesceDrainWake);
++}
++#endif
+ 
+ bool sFrameActive = false;
+ uint32_t sPendingDraws = 0;
+@@ -120,10 +147,16 @@
+ } // namespace
+ 
+ ProcessingMode processing_mode() noexcept { return sProcessingMode; }
++#ifdef __ANDROID__
++uint32_t worker_wakes() noexcept { return sWorkerWake.load(std::memory_order_relaxed); }
++#endif
+ 
+ void init(ProcessingMode mode) {
+   stop_worker();
+   sProcessingMode = mode;
++#ifdef __ANDROID__
++  configure_android_fifo(mode);
++#endif
+ 
+   constexpr uint32_t initialCapacity = 64 * 1024;
+   free(detail::sBufferData);
+@@ -203,7 +236,12 @@
+   if (!sFrameActive || sProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
+     return;
+   }
+-  if (++sPendingDraws >= kDrawBatchSize) {
++#ifdef __ANDROID__
++  const auto batchSize = sDrawBatchSize;
++#else
++  constexpr auto batchSize = kDrawBatchSize;
++#endif
++  if (++sPendingDraws >= batchSize) {
+     publish();
+   }
+ }
+@@ -255,8 +293,16 @@
+     process_to(target, std::memory_order_relaxed);
+     break;
+   case ProcessingMode::Thread: {
+-    sPublished.store(target, std::memory_order_release);
+-    wake_worker();
++    bool needsWake = true;
++#ifdef __ANDROID__
++    // A previously published target already signalled the worker. Still wait for
++    // sProcessed with acquire semantics before reusing any of its buffered data.
++    needsWake = !sCoalesceDrainWake || sPublished.load(std::memory_order_relaxed) != target;
++#endif
++    if (needsWake) {
++      sPublished.store(target, std::memory_order_release);
++      wake_worker();
++    }
+ 
+     uint64_t processed = sProcessed.load(std::memory_order_acquire);
+     if (processed < target) {
+diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
+--- a/lib/gx/fifo.hpp
++++ b/lib/gx/fifo.hpp
+@@ -25,6 +25,9 @@
+   Thread
+ };
+ ProcessingMode processing_mode() noexcept;
++#ifdef __ANDROID__
++uint32_t worker_wakes() noexcept;
++#endif
+ 
+ void init(ProcessingMode mode = ProcessingMode::Thread);
+ void shutdown();

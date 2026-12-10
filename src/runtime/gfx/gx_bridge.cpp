@@ -2283,6 +2283,7 @@ void logCallback(AuroraLogLevel level, const char* module, const char* message, 
 #ifdef __ANDROID__
 PerfCounters perfCounters() {
     auto perf = s_androidPerf;
+    perf.gxWakes = fifo::worker_wakes();
     if (const auto* stats = aurora_get_stats()) {
         // Aurora's GX and compile workers update these counters atomically.
         perf.pipelines = __atomic_load_n(&stats->createdPipelines, __ATOMIC_RELAXED);
@@ -2298,13 +2299,13 @@ void logPerfWindow(const PerfCounters& start, double frames) {
     const auto ms = [](u64 ticks) { return double(ticks) * 1000.0 / double(kTbClock); };
     const auto& config = settings::get();
     logf("rp5", "EFB=%s, vsync=%s, GX=%s, ubershaders=%s, precompile=%s, MSAA=%d, "
-                 "GX drain %.2f ms/frame (%llu calls), begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
+                 "GX drain %.2f ms/frame (%llu calls), %.1f GX wake signals/frame, begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
                  "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u",
          settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
          s_gxThread ? "threaded" : "inline", uberShaderMode() ? "on" : "off",
          config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
          ms(perf.gxSyncTb - start.gxSyncTb) / frames, (unsigned long long)(perf.gxSyncs - start.gxSyncs),
-         ms(perf.beginTb - start.beginTb) / frames,
+         double(perf.gxWakes - start.gxWakes) / frames, ms(perf.beginTb - start.beginTb) / frames,
          (unsigned long long)(perf.efbCopies - start.efbCopies), (unsigned long long)(perf.xfbCopies - start.xfbCopies),
          (unsigned long long)(perf.xfbReads - start.xfbReads), ms(perf.xfbReadTb - start.xfbReadTb),
          perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber);
