@@ -175,8 +175,9 @@ void init() {
         s_thermalStatus = reinterpret_cast<ThermalStatus>(dlsym(s_android, "AThermal_getCurrentThermalStatus"));
         if (acquire && s_thermalStatus) s_thermal = acquire();
     }
-    logf("rp5", "Android build %s, model %s (%s), API %s, game tid=%d, allowed CPUs=%s, window=%ds, thermal=%s",
-         R2_GIT_COMMIT, model, device, sdk, s_tid, allowedCpus().c_str(), s_windowSeconds, s_thermal ? "available" : "unavailable");
+    logf("rp5", "Android build %s, RP5=%s, compiler=%s (%s), model %s (%s), API %s, game tid=%d, allowed CPUs=%s, window=%ds, thermal=%s",
+         R2_GIT_COMMIT, R2_ANDROID_RP5 ? "on" : "off", R2_ANDROID_TUNING, R2_BUILD_CONFIG, model, device, sdk,
+         s_tid, allowedCpus().c_str(), s_windowSeconds, s_thermal ? "available" : "unavailable");
 }
 
 void startGameThread() {
