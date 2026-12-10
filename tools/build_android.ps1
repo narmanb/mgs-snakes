@@ -230,6 +230,7 @@ if (-not (Test-Path $pwFile)) { throw "no password file $pwFile for $Keystore" }
 # (the key's password is the store's: PKCS12, as keytool makes it)
 New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Out))) | Out-Null
 Run "$bt/apksigner$scriptSuffix" @("sign", "--ks", $Keystore, "--ks-key-alias", "mgssnakes", "--ks-pass", "file:$pwFile",
-    "--out", $Out, "$stage/aligned.apk")
-Run "$bt/apksigner$scriptSuffix" @("verify", $Out)
+    "--out", "$stage/signed.apk", "$stage/aligned.apk")
+Run "$bt/apksigner$scriptSuffix" @("verify", "$stage/signed.apk")
+Move-Item -LiteralPath "$stage/signed.apk" -Destination $Out -Force
 "{0}: {1:N0} MB (version {2}, code {3})" -f $Out, ((Get-Item $Out).Length / 1MB), $VersionName, $VersionCode

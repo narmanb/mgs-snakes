@@ -11,9 +11,9 @@ diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
 +#include <cstdlib>
 +#include <string_view>
 +#endif
- 
+
  #include <tracy/Tracy.hpp>
- 
+
 @@ -28,6 +34,27 @@
  // Draws handed to the worker at once: waking it is a system call, too costly for every draw
  // of a heavy frame (drain() still hands over everything at frame ends and sync points)
@@ -39,24 +39,24 @@ diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
 +  Log.info("GX draw batch {}, coalesce drain wake {}", sDrawBatchSize, sCoalesceDrainWake);
 +}
 +#endif
- 
+
  bool sFrameActive = false;
  uint32_t sPendingDraws = 0;
 @@ -120,10 +147,16 @@
  } // namespace
- 
+
  ProcessingMode processing_mode() noexcept { return sProcessingMode; }
 +#ifdef __ANDROID__
 +uint32_t worker_wakes() noexcept { return sWorkerWake.load(std::memory_order_relaxed); }
 +#endif
- 
+
  void init(ProcessingMode mode) {
    stop_worker();
    sProcessingMode = mode;
 +#ifdef __ANDROID__
 +  configure_android_fifo(mode);
 +#endif
- 
+
    constexpr uint32_t initialCapacity = 64 * 1024;
    free(detail::sBufferData);
 @@ -203,7 +236,12 @@
@@ -89,7 +89,7 @@ diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
 +      sPublished.store(target, std::memory_order_release);
 +      wake_worker();
 +    }
- 
+
      uint64_t processed = sProcessed.load(std::memory_order_acquire);
      if (processed < target) {
 diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
@@ -102,6 +102,6 @@ diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
 +#ifdef __ANDROID__
 +uint32_t worker_wakes() noexcept;
 +#endif
- 
+
  void init(ProcessingMode mode = ProcessingMode::Thread);
  void shutdown();

@@ -13,11 +13,11 @@ diff --git a/lib/thread.cpp b/lib/thread.cpp
 +#include <sys/resource.h>
 +#include <unistd.h>
 +#endif
- 
+
  #if defined(__linux__)
  #include <pthread.h>
 @@ -291,7 +299,36 @@
- 
+
    SDL_SetCurrentThreadPriority(to_sdl_priority(options.priority));
    if (options.affinity == Affinity::SharedCache) {
 +#ifdef __ANDROID__
@@ -52,7 +52,7 @@ diff --git a/lib/thread.cpp b/lib/thread.cpp
 +#endif
    }
  }
- 
+
 diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
 --- a/lib/gfx/pipeline_cache.cpp
 +++ b/lib/gfx/pipeline_cache.cpp
@@ -70,13 +70,13 @@ diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
 +#include <sys/resource.h>
 +#include <unistd.h>
 +#endif
- 
+
  #include <SDL3/SDL_iostream.h>
  #include <absl/container/flat_hash_map.h>
 @@ -1160,6 +1170,19 @@
    }
  }
- 
+
 +#ifdef __ANDROID__
 +static int android_worker_option(const char* name, int fallback, int min, int max) {
 +  const char* value = std::getenv(name);
@@ -123,5 +123,5 @@ diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
      }
 +#endif
    }
- 
+
    const size_t loadedCount = load_pipeline_cache();

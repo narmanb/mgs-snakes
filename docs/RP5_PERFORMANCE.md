@@ -6,7 +6,7 @@ The target is sustained NTSC gameplay near 60 FPS on the Retroid Pocket 5 (Snapd
 
 The Android library contains code generated from the owner's US disc 1 at build time. The disc picker still needs the owner's copy at runtime. The public Actions job builds the host recompiler and the Android renderer. The signed game build runs locally or on an owner-controlled private runner with the disc already on its filesystem.
 
-On Linux, install CMake 3.25+, Ninja, a C++ compiler, PowerShell, Python 3, JDK 17+, zlib and zstd development packages, Android platform 35, build-tools 35.0.0, and NDK 27.3.13750724. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, and `JAVA_HOME`.
+On Linux, install CMake 3.31.10 (the CI version), Ninja, a C++ compiler, PowerShell, Python 3, JDK 17+, zlib and zstd development packages, Android platform 35, build-tools 35.0.0, and NDK 27.3.13750724. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, and `JAVA_HOME`.
 
 ```sh
 git submodule update --init --recursive
@@ -20,7 +20,7 @@ On Windows, build the host with `tools/build.ps1 -Target mgsrecomp` when using t
 
 `build/TwinSnakesRecomp-rp5-performance.apk` installs as **Twin Snakes Recomp RP5**. It uses its own application ID, storage and sideload key so it can coexist with an installed release. Choose the disc again on first launch. Keep the RP5 keystore under `.android` to update that test app in place. The test app starts with its own settings, saves and shader cache.
 
-For a private Actions build, label an owner-controlled Linux x64 runner `rp5-disc`. Install CMake, Ninja, PowerShell, Python 3, a compiler and the zlib/zstd development packages on that runner. Set the private repository variable `RP5_DISC_PATH` to the owner's local US disc 1. The workflow installs the Android and Java dependencies and writes the signed APK under `~/rp5-apks` or `RP5_APK_DIR`. Setting `RP5_BUILD_ON_PUSH=1` enables builds on pushes to `rp5-performance`. GitHub requires the workflow to exist on the private repo's default branch for manual dispatch. Use the dispatch **upload_apk** option only for a private artifact.
+For a private Actions build, label an owner-controlled Linux x64 runner `rp5-disc`. Install PowerShell, a compiler and the zlib/zstd development packages on that runner. Set the private repository variable `RP5_DISC_PATH` to the owner's local US disc 1. The workflow installs the SDK and build tools and writes the signed APK under `~/rp5-apks` or `RP5_APK_DIR`. Setting `RP5_BUILD_ON_PUSH=1` enables builds on pushes to `rp5-performance`. GitHub requires the workflow to exist on the private repo's default branch for manual dispatch. Use the dispatch **upload_apk** option for a private artifact.
 
 ## Variants and expected effects
 
