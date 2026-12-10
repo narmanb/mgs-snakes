@@ -283,7 +283,7 @@ else()
 endif()
 set_source_files_properties(src/runtime/recomp_saves_client.cpp PROPERTIES COMPILE_OPTIONS "${_r2_cxx17}")
 if(ANDROID)
-    add_library(mgs_snakes SHARED ${R2_RUNTIME_SOURCES})
+    add_library(mgs_snakes SHARED ${R2_RUNTIME_SOURCES} src/runtime/android_performance.cpp)
     set_target_properties(mgs_snakes PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
 else()
     add_executable(mgs_snakes ${R2_RUNTIME_SOURCES})

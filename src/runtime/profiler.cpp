@@ -24,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -36,6 +37,11 @@
 
 #include "hw/musyx_dsp.h"
 #include "runtime.h"
+#ifdef __ANDROID__
+#include "android_performance.h"
+#include "gfx/gx_bridge.h"
+#include "settings.h"
+#endif
 
 namespace rt {
 
@@ -420,7 +426,30 @@ void stallWatchdog() {
 // --- the 30-second perf line ---------------------------------------------------------------
 struct PerfWindow {
     u64 start = 0, last = 0, frames = 0, slow = 0, longest = 0, draws = 0, idleAtStart = 0, present = 0;
-    u64 auroraWaitAtStart = 0, presentsAtStart = 0, displayNsAtStart = 0;  // (the renderer's figures, issue #45)
+    u64 auroraWaitAtStart = 0, presentsAtStart = 0, acquireAtStart = 0, presentAtStart = 0;
+#ifdef __ANDROID__
+    static constexpr u64 kBinTicks = kTbClock / 2000;  // 0.5 ms; final bucket is open-ended
+    std::array<unsigned, 501> histogram{};
+    std::array<unsigned, 4> over{};
+    u64 cpuStart = 0, cpuEnd = 0;
+    gfx::PerfCounters gfxStart{};
+
+    void recordFrame(u64 interval) {
+        ++histogram[std::min<u64>(interval / kBinTicks, histogram.size() - 1)];
+        constexpr u64 limits[] = {kTbClock / 60, kTbClock / 40, kTbClock / 30, kTbClock / 20};
+        for (size_t i = 0; i < over.size(); ++i) over[i] += interval > limits[i];
+    }
+
+    double percentile(unsigned p) const {
+        const u64 rank = (frames * p + 99) / 100;
+        u64 seen = 0;
+        for (size_t i = 0; i + 1 < histogram.size(); ++i) {
+            seen += histogram[i];
+            if (seen >= rank) return (i + 0.5) * 0.5;
+        }
+        return 250.0;
+    }
+#endif
 };
 PerfWindow s_perf;
 
@@ -429,9 +458,12 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     w.start = w.last = now;
     w.idleAtStart = g_idleTb;
     w.auroraWaitAtStart = g_auroraWaitTb;
-    u64 acquire = 0, present = 0;
-    aurora_get_present_timing(&w.presentsAtStart, &acquire, &present);
-    w.displayNsAtStart = acquire + present;
+    aurora_get_present_timing(&w.presentsAtStart, &w.acquireAtStart, &w.presentAtStart);
+#ifdef __ANDROID__
+    w.cpuStart = androidperf::threadCpuNs();
+    w.gfxStart = gfx::perfCounters();
+    androidperf::resetSamples();
+#endif
 }
 
 const char* presentModeName(u32 mode) {  // (WGPUPresentMode)
@@ -499,6 +531,9 @@ void readTrapTick() {}
 #endif
 
 void diagStart() {
+#ifdef __ANDROID__
+    androidperf::init();
+#endif
 #ifdef _WIN32
     std::thread(stallWatchdog, gameThreadHandle()).detach();
 #else
@@ -526,7 +561,12 @@ void diagPause(bool paused) {
     if (paused) {
         // the window so far, up to its last frame (a window restarts when the game goes on: before,
         // the seconds before the pause were never logged - issue #47's log lost 30 s of play to F1)
-        if (s_perf.start && s_perf.frames && s_perf.last - s_perf.start >= 5 * kTbClock) perfLog(s_perf, s_perf.last, " (to the pause)");
+#ifdef __ANDROID__
+        const u64 minWindow = std::min(5, androidperf::windowSeconds()) * kTbClock;
+#else
+        const u64 minWindow = 5 * kTbClock;
+#endif
+        if (s_perf.start && s_perf.frames && s_perf.last - s_perf.start >= minWindow) perfLog(s_perf, s_perf.last, " (to the pause)");
         s_perf.start = 0;
         s_lastPresent.store(0, std::memory_order_relaxed);  // (the watchdog waits for the next frame)
     } else {
@@ -568,7 +608,15 @@ void diagFramePresented(u32 draws, u64 presentTb) {
     w.longest = std::max(w.longest, interval);
     w.draws += draws;
     w.present += presentTb;
-    if (now - w.start < 30 * kTbClock) return;
+#ifdef __ANDROID__
+    w.recordFrame(interval);
+    w.cpuEnd = androidperf::threadCpuNs();
+    androidperf::sampleFrame();
+    const u64 windowTicks = androidperf::windowSeconds() * kTbClock;
+#else
+    const u64 windowTicks = 30 * kTbClock;
+#endif
+    if (now - w.start < windowTicks) return;
     perfLog(w, now, "");
     perfWindowStart(w, now);
 }
@@ -583,15 +631,26 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
     u64 presents = 0, acquire = 0, present = 0;
     aurora_get_present_timing(&presents, &acquire, &present);
     const u64 shown = presents - w.presentsAtStart;
-    const double displayMs = shown ? double(acquire + present - w.displayNsAtStart) / 1e6 / double(shown) : 0.0;
+    const double acquireMs = shown ? double(acquire - w.acquireAtStart) / 1e6 / double(shown) : 0.0;
+    const double presentMs = shown ? double(present - w.presentAtStart) / 1e6 / double(shown) : 0.0;
     logf("perf", "%.0f s%s: %.1f fps at %.0f Hz, %llu frames over %.1f ms, longest %.0f ms, %llu draws/frame, game thread "
                  "busy %.0f%% (presenting %.1f ms/frame, waiting for the renderer %.1f ms/frame), renderer waiting for "
                  "the display %.1f ms/present (%s), level %u, %s",
          secs, note, double(w.frames) / secs, viRate(), (unsigned long long)w.slow, 1500.0 / viRate(),
          double(w.longest) * 1000.0 / double(kTbClock), (unsigned long long)(w.draws / std::max<u64>(w.frames, 1)),
          std::clamp(busy, 0.0, 100.0), double(w.present) * 1000.0 / double(kTbClock) / frames,
-         double(g_auroraWaitTb - w.auroraWaitAtStart) * 1000.0 / double(kTbClock) / frames, displayMs,
+         double(g_auroraWaitTb - w.auroraWaitAtStart) * 1000.0 / double(kTbClock) / frames, acquireMs + presentMs,
          presentModeName(aurora_get_present_mode()), levelByte(), audio::perfText().c_str());
+#ifdef __ANDROID__
+    const double cpuMs = w.cpuStart && w.cpuEnd >= w.cpuStart ? double(w.cpuEnd - w.cpuStart) / 1e6 / frames : -1.0;
+    androidperf::logWindow(cpuMs, unsigned(w.frames));
+    logf("rp5", "new frame ms p50/p90/p95/p99/max %.1f/%.1f/%.1f/%.1f/%.1f, over 16.67/25/33.33/50 ms %u/%u/%u/%u, "
+                 "surface acquire/present %.2f/%.2f ms per present (%llu presents)",
+         w.percentile(50), w.percentile(90), w.percentile(95), w.percentile(99),
+         double(w.longest) * 1000.0 / double(kTbClock), w.over[0], w.over[1], w.over[2], w.over[3],
+         acquireMs, presentMs, (unsigned long long)shown);
+    gfx::logPerfWindow(w.gfxStart, frames);
+#endif
 }
 
 void profilerStart() {

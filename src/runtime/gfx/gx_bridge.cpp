@@ -288,6 +288,9 @@ bool s_copyLog = false;  // R2_COPY_LOG: every display copy and where it lands
 // sync tokens and the CP's status and pointers: syncing there keeps memory the game reuses
 // afterwards (vertex arrays, textures) from being read late. R2_GX_THREAD=0 renders inline.
 bool s_gxThread = false;
+#ifdef __ANDROID__
+PerfCounters s_androidPerf;
+#endif
 // The game thread's waits on Aurora (R2_FRAME_LOG): syncs and the time they took, and the time
 // beginning a frame took (Aurora waits there for a free frame slot)
 u64 s_syncs = 0, s_syncTb = 0, s_beginTb = 0;
@@ -299,6 +302,10 @@ void gpSync() {
         const u64 dt = tbNow() - t0;
         s_syncTb += dt;
         g_auroraWaitTb += dt;
+#ifdef __ANDROID__
+        ++s_androidPerf.gxSyncs;
+        s_androidPerf.gxSyncTb += dt;
+#endif
     }
 }
 
@@ -310,6 +317,9 @@ void ensureFrame() {
     const u64 dt = tbNow() - t0;
     s_beginTb += dt;
     g_auroraWaitTb += dt;
+#ifdef __ANDROID__
+    s_androidPerf.beginTb += dt;
+#endif
     if (s_inFrame && s_testClear) {
         aur(GX_AURORA_CLEAR);
         fifo::write_u8(0x0F);  // whole target, color, alpha, depth
@@ -2056,6 +2066,9 @@ void onCommand(const u8* p, u32 len) {
                 ensureFrame();
             }
             if (disp && !shown) {
+#ifdef __ANDROID__
+                ++s_androidPerf.efbCopies;
+#endif
                 const u32 tex = v & ~(1u << 14);
                 prepareCopy(tex);
                 fifo::write_u8(0x61);
@@ -2083,6 +2096,10 @@ void onCommand(const u8* p, u32 len) {
                 fifo::write_u32(line);
                 fifo::write_u32(lines);
             }
+#ifdef __ANDROID__
+            if (shown) ++s_androidPerf.xfbCopies;
+            else ++s_androidPerf.efbCopies;
+#endif
             prepareCopy(v);
             fifo::write_data(p, len);
             fifo::publish();
@@ -2258,6 +2275,37 @@ void logCallback(AuroraLogLevel level, const char* module, const char* message, 
 }
 
 }  // namespace
+
+#ifdef __ANDROID__
+PerfCounters perfCounters() {
+    auto perf = s_androidPerf;
+    if (const auto* stats = aurora_get_stats()) {
+        // Aurora's GX and compile workers update these counters atomically.
+        perf.pipelines = __atomic_load_n(&stats->createdPipelines, __ATOMIC_RELAXED);
+        perf.queued = __atomic_load_n(&stats->queuedPipelines, __ATOMIC_RELAXED);
+        perf.skipped = __atomic_load_n(&stats->skippedDraws, __ATOMIC_RELAXED);
+        perf.uber = __atomic_load_n(&stats->uberDraws, __ATOMIC_RELAXED);
+    }
+    return perf;
+}
+
+void logPerfWindow(const PerfCounters& start, double frames) {
+    const auto perf = perfCounters();
+    const auto ms = [](u64 ticks) { return double(ticks) * 1000.0 / double(kTbClock); };
+    const auto& config = settings::get();
+    logf("rp5", "EFB=%s, vsync=%s, GX=%s, ubershaders=%s, precompile=%s, MSAA=%d, "
+                 "GX drain %.2f ms/frame (%llu calls), begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
+                 "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u",
+         settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
+         s_gxThread ? "threaded" : "inline", uberShaderMode() ? "on" : "off",
+         config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
+         ms(perf.gxSyncTb - start.gxSyncTb) / frames, (unsigned long long)(perf.gxSyncs - start.gxSyncs),
+         ms(perf.beginTb - start.beginTb) / frames,
+         (unsigned long long)(perf.efbCopies - start.efbCopies), (unsigned long long)(perf.xfbCopies - start.xfbCopies),
+         (unsigned long long)(perf.xfbReads - start.xfbReads), ms(perf.xfbReadTb - start.xfbReadTb),
+         perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber);
+}
+#endif
 
 void msaaCheckCleanExit() { msaaCheckEnd(); }
 
@@ -2516,6 +2564,15 @@ void readXfbToRam(u32 addr, u32 width, u32 height) {
     if (!s_enabled || !s_xfb || !width || !height || (width & 1) || width > 1024 || height > 1024) return;
     auto* dest = physPtr(addr, width * height * 2);
     if (!dest) return;
+#ifdef __ANDROID__
+    struct ReadbackTimer {
+        u64 start = tbNow();
+        ~ReadbackTimer() {
+            ++s_androidPerf.xfbReads;
+            s_androidPerf.xfbReadTb += tbNow() - start;
+        }
+    } timer;
+#endif
     fifo::drain();
     const auto xfb = aurora::gfx::detail::xfb_at(addr & 0x3FFFFFFF);
     if (!xfb.texture) return;

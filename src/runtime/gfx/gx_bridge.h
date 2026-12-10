@@ -12,6 +12,15 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
 void vblank();                     // once per emulated retrace (keeps the window responsive)
 u64 frames();                      // frames presented
 std::string stats();               // Aurora's per-frame statistics
+#ifdef __ANDROID__
+struct PerfCounters {
+    u64 gxSyncs = 0, gxSyncTb = 0, beginTb = 0;
+    u64 efbCopies = 0, xfbCopies = 0, xfbReads = 0, xfbReadTb = 0;
+    u32 pipelines = 0, queued = 0, skipped = 0, uber = 0;
+};
+PerfCounters perfCounters();
+void logPerfWindow(const PerfCounters& start, double frames);
+#endif
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)
 void menuEvent(const void* sdlEvent);  // every SDL event (opens/closes the menu)
