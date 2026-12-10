@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include "build_info.h"
 #include "runtime.h"
@@ -27,6 +28,7 @@ int s_windowSeconds = 30;
 std::array<unsigned, CPU_SETSIZE> s_samples{};
 int s_cpu = -1;
 unsigned s_sampleEvery = 0;
+uint64_t s_startRunqueueNs = 0;
 AThermalManager* s_thermal = nullptr;
 using ThermalStatus = AThermalStatus (*)(AThermalManager*);
 ThermalStatus s_thermalStatus = nullptr;
@@ -72,6 +74,13 @@ int readCpuField(int cpu, const char* file) {
     return value;
 }
 
+struct CpuInfo {
+    int capacity = 0;
+    int maxKhz = 0;
+    const char* kind = "unknown";
+};
+std::array<CpuInfo, CPU_SETSIZE> s_topology{};
+
 std::string maskText(const cpu_set_t& mask) {
     std::string cpus;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
@@ -85,6 +94,71 @@ std::string maskText(const cpu_set_t& mask) {
 std::string allowedCpus() {
     cpu_set_t mask{};
     return sched_getaffinity(0, sizeof(mask), &mask) == 0 ? maskText(mask) : "unknown";
+}
+
+void configureAffinity() {
+    cpu_set_t allowed{}, big{}, prime{};
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        logf("rp5", "cannot read game thread affinity (errno=%d)", errno);
+        return;
+    }
+    bool haveCapacities = true, haveFrequencies = true;
+    int minCap = INT32_MAX, maxCap = 0, minKhz = INT32_MAX, maxKhz = 0;
+    std::string topology;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        auto& info = s_topology[cpu];
+        info.capacity = readCpuField(cpu, "cpu_capacity");
+        info.maxKhz = readCpuField(cpu, "cpufreq/cpuinfo_max_freq");
+        if (!info.maxKhz) info.maxKhz = readCpuField(cpu, "cpufreq/scaling_max_freq");
+        haveCapacities &= info.capacity > 0;
+        haveFrequencies &= info.maxKhz > 0;
+        minCap = std::min(minCap, info.capacity);
+        maxCap = std::max(maxCap, info.capacity);
+        minKhz = std::min(minKhz, info.maxKhz);
+        maxKhz = std::max(maxKhz, info.maxKhz);
+        if (!topology.empty()) topology += " ";
+        topology += std::to_string(cpu) + ":" + std::to_string(info.capacity) + "/" + std::to_string(info.maxKhz / 1000);
+    }
+    // Prefer scheduler capacity. The frequency fallback is a heuristic for the RP5's
+    // heterogeneous CPU. Require complete data and a clear split before restricting a mask.
+    const bool useCapacity = haveCapacities && minCap * 5LL < maxCap * 4LL;
+    const bool useFrequency = haveFrequencies && minKhz * 5LL < maxKhz * 4LL;
+    const int top = useCapacity ? maxCap : useFrequency ? maxKhz : 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && top > 0; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        auto& info = s_topology[cpu];
+        const int score = useCapacity ? info.capacity : info.maxKhz;
+        const bool isBig = score * 5LL >= top * 4LL;
+        const bool isFastest = isBig && (haveFrequencies ? info.maxKhz == maxKhz : score == top);
+        info.kind = isFastest ? "fastest" : isBig ? "big" : "little";
+        if (isBig) CPU_SET(cpu, &big);
+        if (isFastest) CPU_SET(cpu, &prime);
+    }
+    logf("rp5", "CPU topology (cpu:capacity/max MHz, 0=unknown) %s, class source=%s, big=%s, fastest=%s",
+         topology.c_str(), useCapacity ? "capacity" : useFrequency ? "frequency" : "unavailable",
+         maskText(big).c_str(), maskText(prime).c_str());
+
+    const char* env = getenv("R2_ANDROID_AFFINITY");
+    const std::string_view policy = env ? env : "off";
+    const cpu_set_t* mask = policy == "1" || policy == "big" ? &big : policy == "prime" ? &prime : nullptr;
+    if (mask && !CPU_COUNT(mask)) {
+        logf("rp5", "affinity %s skipped: no reliably classified eligible CPU", env);
+    } else if (mask && sched_setaffinity(0, sizeof(*mask), mask) != 0) {
+        logf("rp5", "affinity %s rejected (errno=%d)", env, errno);
+    } else if (!mask && policy != "off" && policy != "0") {
+        logf("rp5", "ignored unknown affinity policy %s", env);
+    }
+    logf("rp5", "affinity policy=%s, effective CPUs=%s", env ? env : "off", allowedCpus().c_str());
+}
+
+uint64_t runqueueNs() {
+    unsigned long long running = 0, waiting = 0;
+    if (FILE* f = fopen("/proc/thread-self/schedstat", "r")) {
+        if (fscanf(f, "%llu %llu", &running, &waiting) != 2) waiting = 0;
+        fclose(f);
+    }
+    return waiting;
 }
 }  // namespace
 
@@ -118,6 +192,7 @@ void startGameThread() {
     const int after = getpriority(PRIO_PROCESS, s_tid);
     logf("rp5", "game thread tid=%d, priority boost=%s, nice=%d -> %d (read errno=%d)",
          s_tid, boost ? "requested" : "off", before, after, errno);
+    configureAffinity();
 
     if (enabled("R2_ANDROID_PERF_HINT")) {
         s_hintManager = s_hints.load() ? s_hints.manager() : nullptr;
@@ -175,6 +250,7 @@ void resetSamples() {
     s_samples.fill(0);
     s_cpu = -1;
     s_sampleEvery = 0;
+    s_startRunqueueNs = runqueueNs();
 }
 
 void sampleFrame() {
@@ -188,11 +264,16 @@ void logWindow(double cpuMs, unsigned frames) {
     const auto most = std::max_element(s_samples.begin(), s_samples.end());
     const int cpu = *most ? int(most - s_samples.begin()) : -1;
     const int currentKhz = readCpuField(cpu, "cpufreq/scaling_cur_freq");
-    const int maxKhz = readCpuField(cpu, "cpufreq/cpuinfo_max_freq");
+    const CpuInfo info = cpu >= 0 ? s_topology[cpu] : CpuInfo{};
     const int thermal = s_thermal ? int(s_thermalStatus(s_thermal)) : -1;
+    const uint64_t runqueueEnd = runqueueNs();
+    const double runqueueMs = runqueueEnd && runqueueEnd >= s_startRunqueueNs
+                                  ? double(runqueueEnd - s_startRunqueueNs) / 1e6 / frames : -1.0;
     unsigned samples = 0;
     for (unsigned n : s_samples) samples += n;
-    logf("rp5", "game CPU %.2f ms/frame, tid=%d, last cpu=%d, most sampled cpu=%d (%u/%u), freq=%d/%d MHz, thermal=%d, hints=%s, frames=%u",
-         cpuMs, s_tid, s_cpu, cpu, *most, samples, currentKhz / 1000, maxKhz / 1000, thermal, s_hintStatus, frames);
+    logf("rp5", "game CPU %.2f ms/frame, runqueue %.2f ms/frame, tid=%d, last cpu=%d, most sampled cpu=%d (%s, %u/%u), "
+                 "freq=%d/%d MHz, thermal=%d, hints=%s, frames=%u",
+         cpuMs, runqueueMs, s_tid, s_cpu, cpu, info.kind, *most, samples, currentKhz / 1000, info.maxKhz / 1000,
+         thermal, s_hintStatus, frames);
 }
 }  // namespace rt::androidperf
