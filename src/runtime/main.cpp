@@ -282,6 +282,9 @@ void rememberDisc(int number, const std::string& uri) {
 #endif
 
 void quitToDesktop() {
+#ifdef __ANDROID__
+    diagPause(true);        // write a partial gameplay window before the session log closes
+#endif
     state::finishWrites();  // a save state still being written
     cardFlushNow();         // (written once a retrace: the last one's writes may be pending)
     rt::savesync::finish();  // and up to the save server, if one is set up (a few seconds at most)

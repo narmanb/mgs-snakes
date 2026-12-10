@@ -2298,11 +2298,12 @@ void logPerfWindow(const PerfCounters& start, double frames) {
     const auto perf = perfCounters();
     const auto ms = [](u64 ticks) { return double(ticks) * 1000.0 / double(kTbClock); };
     const auto& config = settings::get();
+    const int uber = uberShaderMode();
     logf("rp5", "EFB=%s, vsync=%s, GX=%s, ubershaders=%s, precompile=%s, MSAA=%d, "
                  "GX drain %.2f ms/frame (%llu calls), %.1f GX wake signals/frame, begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
                  "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u",
          settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
-         s_gxThread ? "threaded" : "inline", uberShaderMode() ? "on" : "off",
+         s_gxThread ? "threaded" : "inline", uber == 2 ? "forced" : uber ? "hybrid" : "off",
          config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
          ms(perf.gxSyncTb - start.gxSyncTb) / frames, (unsigned long long)(perf.gxSyncs - start.gxSyncs),
          double(perf.gxWakes - start.gxWakes) / frames, ms(perf.beginTb - start.beginTb) / frames,

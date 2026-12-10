@@ -1,0 +1,86 @@
+# Retroid Pocket 5 Android performance
+
+The target is sustained NTSC gameplay near 60 FPS on the Retroid Pocket 5 (Snapdragon 865, Adreno 650). The owner observed roughly 30 FPS in version 1.1.2 with drops near 20 and 16 FPS, even with texture packs off. Turning V-Sync off was slightly worse than Auto or On. The Android first-start resolution is 960p. Device results for this branch are pending.
+
+## Build and install
+
+The Android library contains code generated from the owner's US disc 1 at build time. The disc picker still needs the owner's copy at runtime. The public Actions job builds the host recompiler and the Android renderer. The signed game build runs locally or on an owner-controlled private runner with the disc already on its filesystem.
+
+On Linux, install CMake 3.25+, Ninja, a C++ compiler, PowerShell, Python 3, JDK 17+, zlib and zstd development packages, Android platform 35, build-tools 35.0.0, and NDK 27.3.13750724. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, and `JAVA_HOME`.
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DR2_HOST_TOOLS_ONLY=ON
+cmake --build build/host --target mgsrecomp
+pwsh -File tools/build_android.ps1 -RP5 -Debuggable \
+  -Disc /path/to/your/USA-disc1.rvz -HostRecomp "$PWD/build/host/mgsrecomp"
+```
+
+On Windows, build the host with `tools/build.ps1 -Target mgsrecomp` when using the project's usual toolchain. Pass its `mgsrecomp.exe` path and the disc path to the same Android script.
+
+`build/TwinSnakesRecomp-rp5-performance.apk` installs as **Twin Snakes Recomp RP5**. It uses its own application ID, storage and sideload key so it can coexist with an installed release. Choose the disc again on first launch. Keep the RP5 keystore under `.android` to update that test app in place. The test app starts with its own settings, saves and shader cache.
+
+For a private Actions build, label an owner-controlled Linux x64 runner `rp5-disc`. Install CMake, Ninja, PowerShell, Python 3, a compiler and the zlib/zstd development packages on that runner. Set the private repository variable `RP5_DISC_PATH` to the owner's local US disc 1. The workflow installs the Android and Java dependencies and writes the signed APK under `~/rp5-apks` or `RP5_APK_DIR`. Setting `RP5_BUILD_ON_PUSH=1` enables builds on pushes to `rp5-performance`. GitHub requires the workflow to exist on the private repo's default branch for manual dispatch. Use the dispatch **upload_apk** option only for a private artifact.
+
+## Variants and expected effects
+
+| Change | RP5 starting point | What to measure |
+| --- | --- | --- |
+| Guest scheduling in `android_performance.cpp` | Request nice −6 after startup; use ADPF on Android 13/API 33+ when the service accepts a session. Affinity is opt-in. | Compare CPU time to wall time and run-queue delay. SDL already requests display priority. The extra boost can be denied. A fixed mask can hurt thermals or migration. |
+| CMake and `build_android.ps1` | `a77` adds `-O3 -mcpu=cortex-a77` to the runtime and recompiled code. | Compare `baseline`, `o3`, and `a77` with identical settings. Larger generated code may hurt the instruction cache. `a77-thinlto` is an optional build experiment with higher compile/link cost. Android PIC and `-ffp-contract=off` are retained. |
+| Aurora worker patch 0067 | Two pipeline workers with a nice floor of 0. GX and render workers use normal scheduler placement. | More room for gameplay threads can trade against cache preparation time. Compare cold-cache skipped draws and warm-cache settings. Aurora's shared-cache placement remains selectable. |
+| Aurora timings patch 0068 and the bridge | Track slot and staging waits, frame-end GX drain, scene submission, surface acquire and present, copy and readback counts. | Distinguish producer stalls, surface blocking, and queue pressure. A staging wait or a slow submission alone cannot establish GPU execution time. |
+| Aurora GX patch 0069 | Keep threaded GX and the existing 16-draw batch. Avoid sending a duplicate worker wake when the drain target is already published. | Compare GX wakes/frame and frame-time tails. The worker completion wait and buffer ownership still synchronize before reuse. Inline GX is a separate experiment. |
+
+Use `-RP5 -Tuning baseline|o3|a77|a77-thinlto` with separate build directories provided by the script. Omitting `-RP5` keeps the ordinary ARM64 build and application ID.
+
+| Startup override | Values |
+| --- | --- |
+| `R2_ANDROID_PERF_VERBOSE` | `1` for 3-second diagnostic windows. Standard windows are 30 seconds. |
+| `R2_ANDROID_PRIORITY`, `R2_ANDROID_PERF_HINT` | `0` or `1` independently. |
+| `R2_ANDROID_AFFINITY` | `off`, `big` (or `1`), `prime`. Uses the thread's permitted CPUs and readable capacity or frequency data. `prime` selects CPUs tied for the fastest eligible class. |
+| `R2_ANDROID_SHADER_WORKERS`, `R2_ANDROID_SHADER_NICE` | 1–8 workers and a minimum nice in −20…19. Use −20 to keep inherited nice. Earlier default worker count was half the logical CPUs, clamped to 1–8. |
+| `R2_ANDROID_RENDER_AFFINITY`, `R2_ANDROID_RENDER_PRIORITY` | `scheduler` or `cache` for both critical workers. `high` also requests nice −4 for them. |
+| `R2_GX_THREAD`, `R2_ANDROID_GX_DRAW_BATCH`, `R2_ANDROID_GX_COALESCE_WAKE` | `0` inline or `1` threaded. Batch 1–64 and wake coalescing `0`/`1` apply to threaded GX. |
+| `R2_UBER`, `R2_NO_PRECOMPILE` | Ubershaders `0` off or `1` hybrid. Set no-precompile to `1` to move cache compilation into gameplay. |
+
+Set overrides with `-Env 'NAME=value;OTHER=value'` at packaging or pass them on launch to a **debuggable** build. Start a fresh app process for each run:
+
+```sh
+adb shell am start -n io.github.gminustwo.mgssnakes.rp5/io.github.gminustwo.mgssnakes.TwinSnakesRecompActivity \
+  --es R2_ANDROID_PERF_VERBOSE 1
+```
+
+## First RP5 runs
+
+Use the same save and 1–3 minutes of movement/camera changes in the same problem section. Keep the RP5 fan/power mode, V-Sync, MSAA and other graphics settings constant. Leave texture packs off. On each build, run the section once to warm its cache before recording sustained gameplay.
+
+| Build | Internal resolution | V-Sync | GX | Cache | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| 1.1.2 | 960p | Match earlier run | Threaded | Warm | Reported baseline, repeat if needed |
+| RP5 A77 | 960p | Same | Threaded | Warm | First comparison |
+| RP5 A77 | 480p | Same | Threaded | Warm | Separate resolution-sensitive work |
+| 1.1.2 | 480p | Same | Threaded | Warm | Cross-check the baseline if resolution changes the result |
+| RP5 A77 | 960p | Same | Inline | Warm | GX comparison if drains or wake activity look costly |
+| RP5 A77 | 960p | Off | Best tested | Warm | Presentation comparison if acquire/present appear costly |
+| RP5 baseline / O3 / A77 | Fixed | Same | Same | Warm | Compare compiler variants with identical runtime controls |
+| RP5 A77 | Fixed | Same | Same | Cold versus warm | Compare ubershaders, precompile and worker count |
+
+Exit from the game menu and send the newest `mgs_snakes_*.log` from `Android/data/io.github.gminustwo.mgssnakes.rp5/files/logs`. USB file transfer or `adb pull /sdcard/Android/data/io.github.gminustwo.mgssnakes.rp5/files/logs` exposes the logs. Use the start and end of one run together.
+
+Confirm gameplay boot, controls, audio and normal game speed. Also check menu open/resume, codecs, cutscenes, widescreen, memory-card save/load, disc access, launcher and Android suspend/resume. Android save states belong to the running session. PAL should still use its own 50 Hz timing.
+
+## Reading the logs and choosing the next change
+
+- The existing `perf` line reports new-picture rate, guest busy time, bridge wait and actual present mode. The `rp5` lines add new-picture frame-time percentiles and absolute threshold counts. Guest busy time includes blocked work outside event idle. Compare it to the separate game-thread CPU clock.
+- A large CPU cost per frame with little movement from 960p to 480p points toward guest CPU work. A large run-queue delay or a change with CPU placement/thermal state makes scheduling or clocks a stronger candidate. CPU placement is sampled at frame boundaries. Frequency is a spot reading for the most-sampled CPU. A zero frequency or −1 thermal/runqueue value means the device did not provide a useful reading.
+- ADPF reports elapsed work minus measured event and bridge waits against the active VI frame budget. Menu and app background transitions close the session. Its availability and nice changes are logged, since Android may reject them.
+- Look for slot/staging stalls and falling GPU workload when changing resolution. Surface acquire and present are logged separately. Neither is a GPU timestamp. Aurora's Tracy build can collect pass timestamps on supporting adapters using `-DTRACY_ENABLE=ON` in the Android CMake cache. Android retains the watchdog's stall duration log. For stacks, use Simpleperf on the debuggable APK with the matching unstripped `libmain.so`.
+- EFB/XFB counts describe commands sent, and readback time includes draining, mapping, and conversion when those steps run. The renderer already uses GPU copies for ordinary XFB presentation. Synchronous readback is a separate bridge path. Preserve that path until a capture shows which callers need changes.
+- Compare pipeline queue depth, pipelines built and skipped draws in cold and warm windows. SDL owns the audio worker. Aurora has a render worker, a FIFO worker in threaded mode, and background pipeline and cache-writer threads. The runtime has separate host workers for input, timers, saves and network tasks. The guest threads are fibers on one game host thread.
+
+The Android build uses optimized RelWithDebInfo by default, with Dawn's release choices for validation and its existing Vulkan/Adreno toggles. Aurora has two frame slots, five staging buffers and a staging remap path with a queue progress pump. The first pass measures these waits while retaining the existing queue depth, surface policy and synchronization. The guest memory and VM fast paths already handle endian conversion, quantized paired singles, native MEM1 memcpy and guest event timing. Select guest/helper changes using an on-device profile. Sustained performance and PGO are deferred until that comparison.
+
+## Upstream merge points
+
+Keep this work on `rp5-performance`. Recheck the Aurora patches against the pinned submodule whenever upstream updates the worker types, FIFO publication, frame-slot ownership or renderer timing API. The build flags and Android SDK assumptions live in `CMakeLists.txt` and `tools/build_android.ps1`. The guest lifecycle and measurements are in `main.cpp`, `profiler.cpp`, `android_performance.cpp` and the GX bridge. Upstream changes to those entry points should be rechecked in an Android build and an RP5 smoke run.
