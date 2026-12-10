@@ -62,6 +62,9 @@ static long gettid() {  // (macOS has no gettid: the thread's system-wide id)
 #include "mods.h"
 #include "achievements.h"
 #include "cpu_speed.h"
+#ifdef __ANDROID__
+#include "android_performance.h"
+#endif
 #include "discord.h"
 #include "runtime.h"
 #include "update.h"
@@ -1607,6 +1610,9 @@ int main(int argc, char** argv) {
     // change code that runs before the first retrace), and the code they changed checked at once
     mods::codesBoot();
     codepatch::checkNow();
+#ifdef __ANDROID__
+    androidperf::startGameThread();
+#endif
     logf("boot", "%u recompiled functions; jumping to %s", g_funcCount, describeAddr(entry).c_str());
     threadsRun(entry);  // the boot fiber runs the game; this thread only takes save states now
 }

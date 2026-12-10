@@ -431,7 +431,7 @@ struct PerfWindow {
     static constexpr u64 kBinTicks = kTbClock / 2000;  // 0.5 ms; final bucket is open-ended
     std::array<unsigned, 501> histogram{};
     std::array<unsigned, 4> over{};
-    u64 cpuStart = 0, cpuEnd = 0;
+    u64 cpuStart = 0, cpuEnd = 0, idleAtLastFrame = 0, auroraWaitAtLastFrame = 0;
     gfx::PerfCounters gfxStart{};
 
     void recordFrame(u64 interval) {
@@ -452,6 +452,9 @@ struct PerfWindow {
 #endif
 };
 PerfWindow s_perf;
+#ifdef __ANDROID__
+bool s_menuPaused = false, s_appBackground = false;
+#endif
 
 void perfWindowStart(PerfWindow& w, u64 now) {
     w = PerfWindow{};
@@ -461,6 +464,8 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     aurora_get_present_timing(&w.presentsAtStart, &w.acquireAtStart, &w.presentAtStart);
 #ifdef __ANDROID__
     w.cpuStart = androidperf::threadCpuNs();
+    w.idleAtLastFrame = g_idleTb;
+    w.auroraWaitAtLastFrame = g_auroraWaitTb;
     w.gfxStart = gfx::perfCounters();
     androidperf::resetSamples();
 #endif
@@ -557,7 +562,7 @@ void diagStart() {
 
 void perfLog(const PerfWindow& w, u64 now, const char* note);
 
-void diagPause(bool paused) {
+static void updateDiagPause(bool paused) {
     if (paused) {
         // the window so far, up to its last frame (a window restarts when the game goes on: before,
         // the seconds before the pause were never logged - issue #47's log lost 30 s of play to F1)
@@ -567,6 +572,9 @@ void diagPause(bool paused) {
         const u64 minWindow = 5 * kTbClock;
 #endif
         if (s_perf.start && s_perf.frames && s_perf.last - s_perf.start >= minWindow) perfLog(s_perf, s_perf.last, " (to the pause)");
+#ifdef __ANDROID__
+        androidperf::pauseHints();
+#endif
         s_perf.start = 0;
         s_lastPresent.store(0, std::memory_order_relaxed);  // (the watchdog waits for the next frame)
     } else {
@@ -576,6 +584,22 @@ void diagPause(bool paused) {
     }
 }
 
+void diagPause(bool paused) {
+#ifdef __ANDROID__
+    s_menuPaused = paused;
+    if (s_appBackground) return;
+#endif
+    updateDiagPause(paused);
+}
+
+#ifdef __ANDROID__
+void diagAppBackground(bool background) {
+    if (s_appBackground == background) return;
+    s_appBackground = background;
+    if (!s_menuPaused) updateDiagPause(background);
+}
+#endif
+
 // R2_STALL_TEST=<seconds> (tests): the game thread stops for 1.5 s once, that long after its first
 // frame, here - a stall report should name this function
 __attribute__((noinline)) void stallTestPause() {
@@ -583,6 +607,9 @@ __attribute__((noinline)) void stallTestPause() {
 }
 
 void diagFramePresented(u32 draws, u64 presentTb) {
+#ifdef __ANDROID__
+    if (s_appBackground) return;
+#endif
     const u64 now = tbNow();
     s_lastPresent.store(now, std::memory_order_relaxed);
     static const double stallTestAt = getenv("R2_STALL_TEST") ? atof(getenv("R2_STALL_TEST")) : 0.0;
@@ -612,6 +639,15 @@ void diagFramePresented(u32 draws, u64 presentTb) {
     w.recordFrame(interval);
     w.cpuEnd = androidperf::threadCpuNs();
     androidperf::sampleFrame();
+    // Use elapsed gameplay work, including scheduler delays. Discount measured guest event
+    // waits and bridge synchronization. Long discontinuities are still counted in the log.
+    const u64 waits = (g_idleTb - w.idleAtLastFrame) + (g_auroraWaitTb - w.auroraWaitAtLastFrame);
+    w.idleAtLastFrame = g_idleTb;
+    w.auroraWaitAtLastFrame = g_auroraWaitTb;
+    if (interval > waits && interval < kTbClock / 4) {
+        const auto ns = [](u64 ticks) { return int64_t(double(ticks) * 1e9 / double(kTbClock)); };
+        androidperf::reportWork(ns(interval - waits), ns(period));
+    }
     const u64 windowTicks = androidperf::windowSeconds() * kTbClock;
 #else
     const u64 windowTicks = 30 * kTbClock;

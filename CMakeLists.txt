@@ -56,6 +56,7 @@ set_property(GLOBAL APPEND PROPERTY JOB_POOLS r2gen=${R2_GEN_JOBS})
 # names one built there (tools/build_android.ps1 passes build/windows/mgsrecomp.exe).
 if(ANDROID)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    option(R2_ANDROID_RP5 "Enable Retroid Pocket 5 performance settings" OFF)
 endif()
 set(R2_HOST_RECOMP "" CACHE FILEPATH "a recompiler built for the build machine (cross builds: Android)")
 
@@ -285,6 +286,7 @@ set_source_files_properties(src/runtime/recomp_saves_client.cpp PROPERTIES COMPI
 if(ANDROID)
     add_library(mgs_snakes SHARED ${R2_RUNTIME_SOURCES} src/runtime/android_performance.cpp)
     set_target_properties(mgs_snakes PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
+    target_compile_definitions(mgs_snakes PRIVATE R2_ANDROID_RP5=$<BOOL:${R2_ANDROID_RP5}>)
 else()
     add_executable(mgs_snakes ${R2_RUNTIME_SOURCES})
 endif()

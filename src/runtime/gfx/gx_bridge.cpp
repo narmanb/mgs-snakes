@@ -164,6 +164,10 @@ void pollEvents() {
         }
         if (e->type == AURORA_SDL_EVENT) {
             const auto t = e->sdl.type;
+#ifdef __ANDROID__
+            if (t == SDL_EVENT_WILL_ENTER_BACKGROUND) diagAppBackground(true);
+            else if (t == SDL_EVENT_DID_ENTER_FOREGROUND) diagAppBackground(false);
+#endif
             // (a touch resumes once lifted - a finger that went down during the pause, not PAUSE's own)
             static bool fingerDownInPause = false;
             if (!s_paused) fingerDownInPause = false;
