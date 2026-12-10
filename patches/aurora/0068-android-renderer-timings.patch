@@ -34,24 +34,16 @@ diff --git a/lib/aurora.cpp b/lib/aurora.cpp
 
  #ifdef AURORA_ENABLE_GX
  #include "gfx/resources.hpp"
-@@ -291,10 +297,33 @@
+@@ -291,10 +297,25 @@
    return true;
  }
 
 +#if defined(__ANDROID__) && defined(AURORA_ENABLE_GX)
-+namespace {
 +using FrameTimingClock = std::chrono::steady_clock;
 +std::atomic<uint64_t> s_endDrainNs{0}, s_submitNs{0}, s_submissions{0};
 +
 +uint64_t elapsed_ns(FrameTimingClock::time_point start) {
 +  return std::chrono::duration_cast<std::chrono::nanoseconds>(FrameTimingClock::now() - start).count();
-+}
-+}
-+
-+void get_end_frame_timing(AuroraFrameTiming& timing) {
-+  timing.endDrainNs = s_endDrainNs.load(std::memory_order_relaxed);
-+  timing.submitNs = s_submitNs.load(std::memory_order_relaxed);
-+  timing.submissions = s_submissions.load(std::memory_order_relaxed);
 +}
 +#endif
 +
@@ -68,7 +60,7 @@ diff --git a/lib/aurora.cpp b/lib/aurora.cpp
    gx::fifo::end_frame();
    gx::texture::end_frame();
    gfx::finish();
-@@ -322,7 +351,14 @@
+@@ -322,7 +343,14 @@
      const auto commands = encoder.Finish(&cmdBufDescriptor);
      {
        ZoneScopedN("Queue Submit");
@@ -83,6 +75,21 @@ diff --git a/lib/aurora.cpp b/lib/aurora.cpp
      }
      for (auto& callback : callbacks) {
        if (callback) {
+@@ -351,6 +379,14 @@
+ #endif
+ }
+ } // namespace
++
++#if defined(__ANDROID__) && defined(AURORA_ENABLE_GX)
++void get_end_frame_timing(AuroraFrameTiming& timing) {
++  timing.endDrainNs = s_endDrainNs.load(std::memory_order_relaxed);
++  timing.submitNs = s_submitNs.load(std::memory_order_relaxed);
++  timing.submissions = s_submissions.load(std::memory_order_relaxed);
++}
++#endif
+ } // namespace aurora
+
+ // C API bindings
 diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
 --- a/lib/gfx/frame.cpp
 +++ b/lib/gfx/frame.cpp

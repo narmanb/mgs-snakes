@@ -81,6 +81,10 @@ Confirm gameplay boot, controls, audio and normal game speed. Also check menu op
 
 The Android build uses optimized RelWithDebInfo by default, with Dawn's release choices for validation and its existing Vulkan/Adreno toggles. Aurora has two frame slots, five staging buffers and a staging remap path with a queue progress pump. The first pass measures these waits while retaining the existing queue depth, surface policy and synchronization. The guest memory and VM fast paths already handle endian conversion, quantized paired singles, native MEM1 memcpy and guest event timing. Select guest/helper changes using an on-device profile. Sustained performance and PGO are deferred until that comparison.
 
+## Toolchain verification
+
+With NDK r27d and Android API 29 as the native target, the host recompiler built, the Android renderer linked, and the changed runtime sources compiled in all four variants. A small AArch64 helper check emitted byte-reversal instructions and separate floating-point multiplies and adds. The FIFO wake policy was exercised with synthetic command input in both GX modes at batch sizes 1, 16 and 64. The Android packaging pipeline compiled the Java code and signed and verified an APK containing a test library. The gameplay APK build stops at the required US disc data, so these checks do not provide device timings or a gameplay smoke test.
+
 ## Upstream merge points
 
 Keep this work on `rp5-performance`. Recheck the Aurora patches against the pinned submodule whenever upstream updates the worker types, FIFO publication, frame-slot ownership or renderer timing API. The build flags and Android SDK assumptions live in `CMakeLists.txt` and `tools/build_android.ps1`. The guest lifecycle and measurements are in `main.cpp`, `profiler.cpp`, `android_performance.cpp` and the GX bridge. Upstream changes to those entry points should be rechecked in an Android build and an RP5 smoke run.

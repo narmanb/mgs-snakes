@@ -339,6 +339,10 @@ if(ANDROID)
     set_target_properties(mgs_snakes PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
     target_compile_definitions(mgs_snakes PRIVATE R2_ANDROID_RP5=$<BOOL:${R2_ANDROID_RP5}>
         R2_ANDROID_TUNING="${_r2_android_tuning}" R2_BUILD_CONFIG="$<CONFIG>")
+    # Link the complete Android renderer in public CI without needing the owner's game disc.
+    add_library(r2_android_renderer_check SHARED EXCLUDE_FROM_ALL tools/android_renderer_check.cpp)
+    target_link_libraries(r2_android_renderer_check PRIVATE aurora::core aurora::gx aurora::vi aurora::pad)
+    target_link_options(r2_android_renderer_check PRIVATE -Wl,--no-undefined)
 else()
     add_executable(mgs_snakes ${R2_RUNTIME_SOURCES})
 endif()

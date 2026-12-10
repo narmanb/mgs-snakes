@@ -50,7 +50,7 @@ jobs:
           cmake --build build/host --target mgsrecomp
           pwsh -NoProfile -File tools/build_android.ps1 -RP5 -ConfigureOnly \
             -HostRecomp "$PWD/build/host/mgsrecomp"
-          cmake --build build/android-rp5-a77 --parallel 3 --target aurora_core aurora_gx
+          cmake --build build/android-rp5-a77 --parallel 3 --target r2_android_renderer_check
 
   private-apk:
     if: >-
