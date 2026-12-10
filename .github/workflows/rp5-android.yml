@@ -1,0 +1,100 @@
+name: RP5 Android
+
+on:
+  push:
+    branches: [rp5-performance]
+  workflow_dispatch:
+    inputs:
+      tuning:
+        description: Android compiler variant
+        type: choice
+        options: [a77, baseline, o3, a77-thinlto]
+        default: a77
+      upload_apk:
+        description: Store the generated APK as a private Actions artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  source-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android and host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libzstd-dev zlib1g-dev ninja-build
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - name: Build the host recompiler and Android renderer
+        run: |
+          cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DR2_HOST_TOOLS_ONLY=ON
+          cmake --build build/host --target mgsrecomp
+          pwsh -NoProfile -File tools/build_android.ps1 -RP5 -ConfigureOnly \
+            -HostRecomp "$PWD/build/host/mgsrecomp"
+          cmake --build build/android-rp5-a77 --parallel 3 --target aurora_core aurora_gx
+
+  private-apk:
+    if: >-
+      github.event.repository.private &&
+      github.ref == 'refs/heads/rp5-performance' &&
+      (github.event_name == 'workflow_dispatch' || vars.RP5_BUILD_ON_PUSH == '1')
+    runs-on: [self-hosted, linux, x64, rp5-disc]
+    timeout-minutes: 60
+    env:
+      RP5_DISC_PATH: ${{ vars.RP5_DISC_PATH }}
+      RP5_APK_DIR: ${{ vars.RP5_APK_DIR }}
+      TUNING: ${{ inputs.tuning || 'a77' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install the Android SDK and NDK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - name: Build the host recompiler
+        run: |
+          cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DR2_HOST_TOOLS_ONLY=ON
+          cmake --build build/host --target mgsrecomp
+      - name: Build and verify the signed APK
+        id: apk
+        shell: pwsh
+        run: |
+          if (-not $env:RP5_DISC_PATH -or -not (Test-Path -LiteralPath $env:RP5_DISC_PATH -PathType Leaf)) {
+            throw "Set RP5_DISC_PATH to your USA disc 1 image already on the private runner."
+          }
+          $destination = $env:RP5_APK_DIR
+          if (-not $destination) {
+            $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+            $destination = Join-Path $profile "rp5-apks"
+          }
+          $name = if ($env:TUNING -eq "a77") { "TwinSnakesRecomp-rp5-performance.apk" }
+                  else { "TwinSnakesRecomp-rp5-$env:TUNING.apk" }
+          $apk = Join-Path $destination $name
+          ./tools/build_android.ps1 -RP5 -Debuggable -Tuning $env:TUNING -Disc $env:RP5_DISC_PATH `
+            -HostRecomp "$PWD/build/host/mgsrecomp" -Out $apk
+          "path=$apk" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_apk
+        with:
+          name: TwinSnakesRecomp-rp5-${{ env.TUNING }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7

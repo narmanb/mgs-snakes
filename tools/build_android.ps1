@@ -26,6 +26,7 @@ param(
     [string]$Tuning = "",
     [string]$Env = "",   # "R2_WATCHDOG=5;R2_IRQ_LOG=1": environment for the app (SDL's SDL_ENV.* meta-data; debugging)
     [switch]$Configure,
+    [switch]$ConfigureOnly,  # verify the toolchain and fetch dependencies without a disc
     [switch]$Debuggable  # test builds: the launch intent's R2_* extras become environment variables
 )
 $ErrorActionPreference = "Stop"
@@ -115,7 +116,7 @@ if (Test-Path "$build/CMakeCache.txt") {
         $Configure = $true
     }
 }
-if ($Configure -or -not (Test-Path "$build/build.ninja")) {
+if ($Configure -or $ConfigureOnly -or -not (Test-Path "$build/build.ninja")) {
     $a = @("-S", $root, "-B", $build, "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_BUILD_TYPE=$Config",
         "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake", "-DANDROID_ABI=arm64-v8a",
         "-DANDROID_PLATFORM=android-$minSdk", "-DANDROID_STL=c++_static", "-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON",
@@ -128,6 +129,7 @@ if ($Configure -or -not (Test-Path "$build/build.ninja")) {
     if ($Disc) { $a += "-DR2_DOL=$Disc" }
     Run $cmake $a
 }
+if ($ConfigureOnly) { return }
 Run $cmake @("--build", $build, "--target", "mgs_snakes")
 $so = "$build/libmain.so"
 if (-not (Test-Path $so)) { throw "no $so" }

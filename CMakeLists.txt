@@ -34,7 +34,24 @@ set(AURORA_ENABLE_CARD OFF CACHE BOOL "" FORCE)
 set(AURORA_ENABLE_RMLUI OFF CACHE BOOL "" FORCE)
 set(AURORA_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 set(AURORA_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(extern/aurora EXCLUDE_FROM_ALL)
+option(R2_HOST_TOOLS_ONLY "Build the native disc reader and recompiler with system zlib and zstd" OFF)
+set(_r2_zstd zstd::libzstd)
+if(R2_HOST_TOOLS_ONLY)
+    if(CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "R2_HOST_TOOLS_ONLY needs a native compiler")
+    endif()
+    find_package(ZLIB REQUIRED)
+    find_package(zstd CONFIG REQUIRED)
+    if(NOT TARGET zstd::libzstd)
+        if(TARGET zstd::libzstd_static)
+            set(_r2_zstd zstd::libzstd_static)
+        else()
+            set(_r2_zstd zstd::libzstd_shared)
+        endif()
+    endif()
+else()
+    add_subdirectory(extern/aurora EXCLUDE_FROM_ALL)
+endif()
 
 # The game's own main.dol, or the user's disc image (ISO/GCM/RVZ/WIA) it is read from; never
 # committed. Defaults to the first that exists of the usual places.
@@ -95,11 +112,15 @@ add_executable(mgsrecomp
     src/recompiler/ppc.cpp
     src/common/disc_image.cpp)
 target_compile_definitions(mgsrecomp PRIVATE ${R2_DEFS})
-target_link_libraries(mgsrecomp PRIVATE zstd::libzstd ZLIB::ZLIB)
+target_link_libraries(mgsrecomp PRIVATE ${_r2_zstd} ZLIB::ZLIB)
 
 # disc_compare <a> <b>: check the disc image reader (not built by default)
 add_executable(disc_compare EXCLUDE_FROM_ALL src/common/disc_compare.cpp src/common/disc_image.cpp)
-target_link_libraries(disc_compare PRIVATE zstd::libzstd ZLIB::ZLIB)
+target_link_libraries(disc_compare PRIVATE ${_r2_zstd} ZLIB::ZLIB)
+
+if(R2_HOST_TOOLS_ONLY)
+    return()
+endif()
 
 # --- generated code ---------------------------------------------------------------------
 # One program holds every release of the game it is built with: USA (GGSEA4, R2_DOL) and, when
