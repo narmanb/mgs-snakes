@@ -335,7 +335,7 @@ else()
 endif()
 set_source_files_properties(src/runtime/recomp_saves_client.cpp PROPERTIES COMPILE_OPTIONS "${_r2_cxx17}")
 if(ANDROID)
-    add_library(mgs_snakes SHARED ${R2_RUNTIME_SOURCES} src/runtime/android_performance.cpp)
+    add_library(mgs_snakes SHARED ${R2_RUNTIME_SOURCES} src/runtime/android_performance.cpp src/runtime/android_profiler.cpp)
     set_target_properties(mgs_snakes PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads
     target_compile_definitions(mgs_snakes PRIVATE R2_ANDROID_RP5=$<BOOL:${R2_ANDROID_RP5}>
         R2_ANDROID_TUNING="${_r2_android_tuning}" R2_BUILD_CONFIG="$<CONFIG>")

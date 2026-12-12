@@ -39,6 +39,7 @@
 #include "runtime.h"
 #ifdef __ANDROID__
 #include "android_performance.h"
+#include "android_profiler.h"
 #include "gfx/gx_bridge.h"
 #include "settings.h"
 #endif
@@ -470,6 +471,7 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     aurora_get_present_timing(&w.presentsAtStart, &w.acquireAtStart, &w.presentAtStart);
 #ifdef __ANDROID__
     w.cpuStart = w.cpuEnd = androidperf::threadCpuNs();
+    if (g_gxCmdStart) g_gxCmdStart = now;  // (in GX processing now: only what follows is this window's)
     w.gxCmdAtStart = g_gxCmdTb;
     w.pollAtStart = g_pollTb;
     w.idleAtLastFrame = g_idleTb;
@@ -496,7 +498,7 @@ u64 g_idleTb = 0;  // events.cpp idleWait: time the game thread spent waiting fo
 u64 g_auroraWaitTb = 0;
 #ifdef __ANDROID__
 bool g_splitTiming = false;
-u64 g_gxCmdTb = 0, g_pollTb = 0;
+u64 g_gxCmdTb = 0, g_pollTb = 0, g_gxCmdStart = 0;
 #endif
 
 #ifdef _WIN32
@@ -576,6 +578,9 @@ void diagStart() {
 void perfLog(const PerfWindow& w, u64 now, const char* note);
 
 static void updateDiagPause(bool paused) {
+#ifdef __ANDROID__
+    androidprof::setPaused(paused);
+#endif
     if (paused) {
         // the window so far, up to its last frame (a window restarts when the game goes on: before,
         // the seconds before the pause were never logged - issue #47's log lost 30 s of play to F1)
@@ -622,6 +627,7 @@ __attribute__((noinline)) void stallTestPause() {
 void diagFramePresented(u32 draws, u64 presentTb) {
 #ifdef __ANDROID__
     if (s_appBackground) return;
+    if (!s_menuPaused) androidprof::setPaused(false);  // (the profiler samples from the first frame of play)
 #endif
     const u64 now = tbNow();
     s_lastPresent.store(now, std::memory_order_relaxed);
@@ -743,6 +749,9 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
 }
 
 void profilerStart() {
+#ifdef __ANDROID__
+    androidprof::start();
+#endif
     const char* env = getenv("R2_PROFILE");
     if (!env || !*env) return;
 #ifndef _WIN32

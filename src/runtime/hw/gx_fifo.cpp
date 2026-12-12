@@ -255,9 +255,10 @@ void cpRun() {
     static int depth = 0;
     if (g_splitTiming && depth == 0) {
         ++depth;
-        const u64 t0 = tbNow();
+        g_gxCmdStart = tbNow();
         cpRunNow();
-        g_gxCmdTb += tbNow() - t0;
+        g_gxCmdTb += tbNow() - g_gxCmdStart;  // (the menu's pause runs in here: a window after it starts later)
+        g_gxCmdStart = 0;
         --depth;
         return;
     }
