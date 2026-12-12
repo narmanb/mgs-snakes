@@ -88,3 +88,41 @@ With NDK r27d and Android API 29 as the native target, the host recompiler built
 ## Upstream merge points
 
 Keep this work on `rp5-performance`. Recheck the Aurora patches against the pinned submodule whenever upstream updates the worker types, FIFO publication, frame-slot ownership or renderer timing API. The build flags and Android SDK assumptions live in `CMakeLists.txt` and `tools/build_android.ps1`. The guest lifecycle and measurements are in `main.cpp`, `profiler.cpp`, `android_performance.cpp` and the GX bridge. Upstream changes to those entry points should be rechecked in an Android build and an RP5 smoke run.
+
+## First device results (2026-12-12, build e025df57d0, RP5 A77, NTSC USA disc 1)
+
+These are unmatched scenes from five sessions, not an A/B against 1.1.2. They show where to measure next, not how much any change gains.
+
+| Window end | EFB | FPS | Draws/frame | Game thread busy | Game CPU ms/frame | Spot freq MHz |
+| --- | --- | --- | --- | --- | --- | --- |
+| 14:17:56 | 960p | 29.6 | 4,919 | 66% | 21.85 | 2419 |
+| 14:18:27 | 960p | 40.2 | 2,331 | 59% | 13.97 | 2054 |
+| 14:23:07 | 960p | 41.8 | 3,100 | 60% | 13.61 | 2419 |
+| 14:28:20 | 480p | 29.6 | 3,041 | 46% | 14.89 | 2419 |
+| 14:28:50 | 480p | 29.5 | 4,506 | 56% | 18.02 | 1862 |
+| 14:29:15 | 480p | 30.0 | 3,485 | 46% | 14.96 | 1574 |
+| 14:30:33 | 960p | 35.3 | 4,285 | 66% | 16.68 | 2419 |
+
+- **Game-thread CPU follows the draw count, not the resolution.** In gameplay windows it is about 3–5 µs per draw plus a fixed 5–7 ms. 480p windows sit on the same line as 960p ones. The spot frequency varies from 1.6 to 2.4 GHz, which also scales CPU time and is only one reading per window.
+- **Display and renderer back-pressure are small.** Frame slot and staging waits are 0.00 ms/frame, display wait is about 0.3 ms/present, and the run queue is 0.15–0.65 ms/frame with thermal severity 0. These windows do not show the game waiting on the GPU or the scheduler.
+- **The frame rate is quantized to the 60 Hz retrace.** In the slow windows every new frame took over 16.67 ms (for example 890 of 890), with p50 near 33.8 ms. At 21.85 ms the 14:17:56 window cannot make 60 at all. In the 480p windows the game thread was idle about half of each 33 ms frame and still held 30. The average of 14.9–18 ms is at or above the 16.67 ms budget, so frames regularly miss a retrace. Whether the game then holds itself at 30 is its own pacing, which these counters cannot show. A per-frame distribution of game-thread CPU would.
+
+### Which counters overlap
+
+- *Game thread busy* is wall time minus guest event idle. It contains *presenting* (Aurora's end of frame on the game thread) and *waiting for the renderer* (`g_auroraWaitTb`: bridge GX drains plus frame-begin waits).
+- The `rp5` lines' *GX drain* and *begin* ms/frame are components of *waiting for the renderer*. *End GX drain* is measured inside Aurora's end of frame, so it is likely part of *presenting*.
+- *Game CPU ms/frame* is the thread's CPU clock. It includes guest code, the bridge's GX translation and the CPU side of presenting. It leaves out time blocked in those waits.
+- *Surface acquire/present*, *display wait* and *scene queue submit* are host timings on the render worker. None of them is a GPU timestamp.
+
+### Next measurement: guest work versus graphics preparation
+
+Split *game CPU* into the bridge's GX command translation and everything else, in the same window. One way is to accumulate `tbNow()` ticks inside `rt::execute` / `cpRun` in `gx_bridge.cpp`, minus the drains `gpSync` already counts, and log *guest ≈ CPU − GX translation*. Gate it on `R2_ANDROID_PERF_VERBOSE` because it adds a timer read per command batch. Run it on a warmed, repeatable route with the 3-second windows and a fixed camera at each spot. Use the same spots at 960p and 480p. If the translation share is large, the bridge is the target. If it is small, Simpleperf on the debuggable APK with the matching unstripped `libmain.so` points at the recompiled functions.
+
+### Crash fix to test on the device (separate from performance)
+
+Commit "android: make Java calls from guest fibers on the SDL thread's stack" moves SDL's cursor, relative mouse, rumble, URL and window calls, plus the activity's Java methods, onto the SDL thread's own stack when the game calls them. The session log names both stacks once at startup (`thread` line: `Android: SDL thread stack …`). Smoke tests:
+
+- Open and close the menu with the controller and with touch, several times, including a tap in the menu.
+- Switch between 960p and 480p repeatedly in the menu, then choose Resume Game.
+- Send the app to the background and bring it back, both in gameplay and with the menu open.
+- Check that rumble and an opened link (if a menu row has one) still work.
