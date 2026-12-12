@@ -26,9 +26,19 @@ using s16 = int16_t;
 using s32 = int32_t;
 using s64 = int64_t;
 
-extern u8* g_base;
-extern volatile u32 g_irqPending;  // nonzero when an interrupt/event wants service
-extern bool g_watch;               // R2_WATCH: report guest stores to an address range
+// Android: the library's own globals that recompiled code reads all the time are not
+// preemptible (ELF hidden visibility). In the shared library a default-visibility global is
+// reached through the GOT, two dependent loads; a hidden one is one load. Every guest access
+// reads g_base (a store also g_watch) and, with -fno-strict-aliasing, reloads them after every
+// guest store. Desktop builds are executables: their globals are one load already.
+#if defined(__ANDROID__)
+#define RT_LOCAL __attribute__((visibility("hidden")))
+#else
+#define RT_LOCAL
+#endif
+extern RT_LOCAL u8* g_base;
+extern RT_LOCAL volatile u32 g_irqPending;  // nonzero when an interrupt/event wants service
+extern RT_LOCAL bool g_watch;               // R2_WATCH: report guest stores to an address range
 void watchStore(u32 a, u32 v, int size);
 void watchHost(u32 phys, u32 len, const char* who);  // DMA/HLE writes (call after writing)
 
@@ -38,8 +48,8 @@ void ioWrite(u32 a, u32 v, int size);
 
 // --- VM region (vm.cpp) --------------------------------------------------------------------
 constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
-extern u8* g_vmRead[kVmLen >> 12];   // host page for reads (null: walk the page table)
-extern u8* g_vmWrite[kVmLen >> 12];  // host page for writes (null: walk, set C, check PP)
+extern RT_LOCAL u8* g_vmRead[kVmLen >> 12];   // host page for reads (null: walk the page table)
+extern RT_LOCAL u8* g_vmWrite[kVmLen >> 12];  // host page for writes (null: walk, set C, check PP)
 u8* vmMiss(u32 a, bool write);       // may run the game's page fault handler
 inline bool isVm(u32 a) { return a - kVmStart < kVmLen; }
 inline u8* vmr(u32 a) {
@@ -341,7 +351,7 @@ extern bool g_trace;
 // disc (code_patch.cpp). fnEntry returns true when it ran the function itself (in the
 // interpreter); the recompiled body is skipped then. g_fnFlags here: the running release's array.
 enum : u8 { kFnTraced = 1, kFnChanged = 2 };
-extern u8* g_fnFlags;
+extern RT_LOCAL u8* g_fnFlags;
 bool fnEntry(Ctx& c, u32 addr, u32 index);
 void traceFlagsApply();  // after g_trace was set: every function traced
 
