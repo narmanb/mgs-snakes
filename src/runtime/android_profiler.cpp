@@ -122,8 +122,9 @@ uint64_t fnOf(uint64_t pc) {
 }
 
 bool isLibHelper(const Fn& f) {
-    // the C library's and the system's leaf code: charged to the first caller in the game's library
-    return f.lib != "libmain.so";
+    // the C library's and the system's leaf code: charged to the first callers in the game's
+    // library; so is tbNow (reading the clock costs ~150 ns on a Snapdragon 865: who asks?)
+    return f.lib != "libmain.so" || f.name == "rt::tbNow()";
 }
 
 // rough categories for the breakdown line

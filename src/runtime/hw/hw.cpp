@@ -149,7 +149,8 @@ void aiTraceEvent(char kind, u32 v) {
     const u32 mixes = s_aiMixes[v];
     const auto it = s_aiMixesPlayed.find(v);
     // (a skipped cinematic runs the audio clock fast and silent: blocks repeat there by design)
-    if (it != s_aiMixesPlayed.end() && it->second == mixes && s_audioSpeed == 1.0 && !s_audioMute) {
+    static int lines = 0;  // (the first 400)
+    if (it != s_aiMixesPlayed.end() && it->second == mixes && s_audioSpeed == 1.0 && !s_audioMute && lines++ < 400) {
         std::string trail;
         const u64 now = tbNow();
         for (u32 i = 0; i < std::size(s_aiEvents) && i < s_aiEventCount; i++) {
@@ -1224,7 +1225,8 @@ void onAi() {
         const u32 next = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
         const bool pending = dspCsr() & CSR_AIDINT;
         const double late = s_aiDue ? double(now - s_aiDue) * 1000.0 / kTbClock : 0.0;
-        if ((pending || next == s_aiDma.addr || late > 2.0) && s_audioSpeed == 1.0)
+        static int lines = 0;  // (a heavy scene is late at every block: the first 400)
+        if ((pending || next == s_aiDma.addr || late > 2.0) && s_audioSpeed == 1.0 && lines++ < 400)
             logf("ai", "boundary %.2f ms late: interrupt %s, next %08X%s", late, pending ? "NOT handled" : "handled",
                  next, next == s_aiDma.addr ? " = the block just played" : "");
     }
