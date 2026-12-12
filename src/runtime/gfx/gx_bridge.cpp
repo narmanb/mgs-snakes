@@ -312,8 +312,12 @@ PerfCounters s_androidPerf;
 // The game thread's waits on Aurora (R2_FRAME_LOG): syncs and the time they took, and the time
 // beginning a frame took (Aurora waits there for a free frame slot)
 u64 s_syncs = 0, s_syncTb = 0, s_beginTb = 0;
-void gpSync() {
+// cause (Android's session log): 1 the CPU read a CP register, 2 a draw done or draw sync token
+void gpSync(int cause = 0) {
     if (s_gxThread && s_inFrame) {
+#ifdef __ANDROID__
+        const bool work = fifo::get_buffer_size() != 0;  // (nothing sent since the last: no wait)
+#endif
         const u64 t0 = tbNow();
         fifo::drain();
         s_syncs++;
@@ -323,9 +327,12 @@ void gpSync() {
 #ifdef __ANDROID__
         ++s_androidPerf.gxSyncs;
         s_androidPerf.gxSyncTb += dt;
+        if (work && cause == 1) ++s_androidPerf.cpSyncs, s_androidPerf.cpSyncTb += dt;
+        if (work && cause == 2) ++s_androidPerf.tokenSyncs, s_androidPerf.tokenSyncTb += dt;
 #endif
     }
 }
+void gpSyncCpRead() { gpSync(1); }
 
 void ensureFrame() {
     if (s_inFrame) return;
@@ -2139,7 +2146,7 @@ void onCommand(const u8* p, u32 len) {
         fifo::write_data(p, len);
         // Draw done / draw sync tokens: the game may reuse the memory behind earlier draws once
         // it sees them (Aurora's worker reads arrays and textures when it gets to a draw)
-        if ((reg == 0x45 && (v & 2)) || reg == 0x47 || reg == 0x48) gpSync();
+        if ((reg == 0x45 && (v & 2)) || reg == 0x47 || reg == 0x48) gpSync(2);
         return;
     }
     case 0x10: {  // XF register load: shadow the viewport and projection (scissor box offset)
@@ -2315,7 +2322,8 @@ void logPerfWindow(const PerfCounters& start, double frames) {
     const int uber = uberShaderMode();
     logf("rp5", "EFB=%s, vsync=%s, GX=%s, ubershaders=%s, precompile=%s, MSAA=%d, "
                  "GX drain %.2f ms/frame (%llu calls), %.1f GX wake signals/frame, begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
-                 "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u",
+                 "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u; "
+                 "syncs that waited for the renderer: on CP reads %.1f/frame %.2f ms/frame, on draw done/tokens %.1f/frame %.2f ms/frame",
          settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
          s_gxThread ? "threaded" : "inline", uber == 2 ? "forced" : uber ? "hybrid" : "off",
          config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
@@ -2323,7 +2331,9 @@ void logPerfWindow(const PerfCounters& start, double frames) {
          double(perf.gxWakes - start.gxWakes) / frames, ms(perf.beginTb - start.beginTb) / frames,
          (unsigned long long)(perf.efbCopies - start.efbCopies), (unsigned long long)(perf.xfbCopies - start.xfbCopies),
          (unsigned long long)(perf.xfbReads - start.xfbReads), ms(perf.xfbReadTb - start.xfbReadTb),
-         perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber);
+         perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber,
+         double(perf.cpSyncs - start.cpSyncs) / frames, ms(perf.cpSyncTb - start.cpSyncTb) / frames,
+         double(perf.tokenSyncs - start.tokenSyncs) / frames, ms(perf.tokenSyncTb - start.tokenSyncTb) / frames);
 }
 #endif
 
@@ -2472,7 +2482,7 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_enabled = true;
     if (s_xfbScaleX != 1.f) AuroraSetXfbScaleX(s_xfbScaleX);  // set before Aurora was up
     gxSetSink(onCommand);
-    gxSetSyncHook(gpSync);
+    gxSetSyncHook(gpSyncCpRead);
     return true;
 }
 

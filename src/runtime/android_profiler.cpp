@@ -10,7 +10,7 @@
 // have names - and logs, when the game pauses and every 20 s of play:
 //   * a breakdown: game code, guest memory helpers, graphics bridge, Aurora and the driver,
 //     audio, the C library and system calls, other;
-//   * the top functions by self time (library helpers such as memcpy with their caller);
+//   * the top functions by self time (library helpers such as memcpy with their first two callers);
 //   * the top functions by inclusive time (anywhere in the sampled frames).
 // Addresses outside named functions are logged as library+offset, for the unstripped libmain.so.
 #include "android_profiler.h"
@@ -180,13 +180,16 @@ void add(const Sample& s) {
     const uint64_t leaf = fnOf(s.f[0]);
     const Fn& lf = s_fns[leaf];
     if (isLibHelper(lf)) {
+        // with the first two callers in the game's library (the first is often a thin wrapper,
+        // such as tbNow around clock_gettime)
         std::string label = lf.name;
-        for (int i = 1; i < kDepth && s.f[i]; i++) {
+        uint64_t prev = 0;
+        for (int i = 1, callers = 0; i < kDepth && s.f[i] && callers < 2; i++) {
             const uint64_t c = fnOf(s.f[i]);
-            if (!isLibHelper(s_fns[c])) {
-                label += " <- " + s_fns[c].name;
-                break;
-            }
+            if (isLibHelper(s_fns[c]) || c == prev) continue;  // (lr and the first record can repeat)
+            label += " <- " + s_fns[c].name;
+            prev = c;
+            callers++;
         }
         s_w.helpers[label]++;
     } else {
@@ -230,7 +233,7 @@ void report(const char* why) {
     for (auto& [f, n] : s_w.self) self.emplace_back(s_fns[f].name, n);
     for (auto& [label, n] : s_w.helpers) self.emplace_back(label, n);
     std::sort(self.begin(), self.end(), [](auto& a, auto& b) { return a.second > b.second; });
-    logf("prof", "self time, %% of busy samples (C library and system code with its first caller in the game's library):");
+    logf("prof", "self time, %% of busy samples (C library and system code with its first two callers in the game's library):");
     for (size_t i = 0; i < self.size() && i < 40; i++) logf("prof", "%5.1f%%  %s", double(self[i].second) * pct, self[i].first.c_str());
 
     std::vector<std::pair<uint64_t, uint32_t>> incl(s_w.incl.begin(), s_w.incl.end());

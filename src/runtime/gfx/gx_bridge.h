@@ -15,6 +15,7 @@ std::string stats();               // Aurora's per-frame statistics
 #ifdef __ANDROID__
 struct PerfCounters {
     u64 gxSyncs = 0, gxSyncTb = 0, beginTb = 0;
+    u64 cpSyncs = 0, cpSyncTb = 0, tokenSyncs = 0, tokenSyncTb = 0;  // the syncs that waited, by cause
     u64 efbCopies = 0, xfbCopies = 0, xfbReads = 0, xfbReadTb = 0;
     u32 gxWakes = 0, pipelines = 0, queued = 0, skipped = 0, uber = 0;
 };
