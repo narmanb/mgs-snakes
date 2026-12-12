@@ -157,7 +157,15 @@ void pollEventsNow();
 // Android: SDL's event pump and Aurora's cursor and relative mouse updates call into Java (SDL's
 // cursor, relative mouse and window calls), and so may the menu's event handling: on the SDL
 // thread's own stack, not the guest fiber's (threads.cpp, callOnHostStack).
-void pollEvents() { onHostStack([] { pollEventsNow(); }); }
+void pollEvents() {
+#ifdef __ANDROID__
+    const u64 t0 = g_splitTiming ? tbNow() : 0;
+    onHostStack([] { pollEventsNow(); });
+    if (g_splitTiming) g_pollTb += tbNow() - t0;
+#else
+    pollEventsNow();
+#endif
+}
 
 void pollEventsNow() {
     s_lastPollTb = tbNow();

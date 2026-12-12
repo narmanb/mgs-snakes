@@ -165,6 +165,7 @@ uint64_t runqueueNs() {
 void init() {
     s_tid = gettid();
     s_windowSeconds = envFlag("R2_ANDROID_PERF_VERBOSE") ? 3 : 30;
+    g_splitTiming = s_windowSeconds == 3;  // (profiler.cpp: the game thread's CPU split, per-frame CPU)
     char model[PROP_VALUE_MAX]{}, device[PROP_VALUE_MAX]{}, sdk[PROP_VALUE_MAX]{};
     __system_property_get("ro.product.model", model);
     __system_property_get("ro.product.device", device);

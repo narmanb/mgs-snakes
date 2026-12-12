@@ -432,6 +432,11 @@ struct PerfWindow {
     std::array<unsigned, 501> histogram{};
     std::array<unsigned, 4> over{};
     u64 cpuStart = 0, cpuEnd = 0, idleAtLastFrame = 0, auroraWaitAtLastFrame = 0;
+    // R2_ANDROID_PERF_VERBOSE: GX command processing and event polling at the start, and each
+    // frame's game-thread CPU (0.5 ms bins; frames counted from the window's second one)
+    u64 gxCmdAtStart = 0, pollAtStart = 0;
+    std::array<unsigned, 101> cpuHistogram{};
+    unsigned cpuFrames = 0, cpuOver = 0;
     gfx::PerfCounters gfxStart{};
     AuroraFrameTiming rendererStart{};
 
@@ -464,7 +469,9 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     w.auroraWaitAtStart = g_auroraWaitTb;
     aurora_get_present_timing(&w.presentsAtStart, &w.acquireAtStart, &w.presentAtStart);
 #ifdef __ANDROID__
-    w.cpuStart = androidperf::threadCpuNs();
+    w.cpuStart = w.cpuEnd = androidperf::threadCpuNs();
+    w.gxCmdAtStart = g_gxCmdTb;
+    w.pollAtStart = g_pollTb;
     w.idleAtLastFrame = g_idleTb;
     w.auroraWaitAtLastFrame = g_auroraWaitTb;
     w.gfxStart = gfx::perfCounters();
@@ -487,6 +494,10 @@ const char* presentModeName(u32 mode) {  // (WGPUPresentMode)
 
 u64 g_idleTb = 0;  // events.cpp idleWait: time the game thread spent waiting for the next event
 u64 g_auroraWaitTb = 0;
+#ifdef __ANDROID__
+bool g_splitTiming = false;
+u64 g_gxCmdTb = 0, g_pollTb = 0;
+#endif
 
 #ifdef _WIN32
 // R2_READ_TRAP=<guest address>,<seconds> (debugging): from that many seconds on, the host page holding
@@ -639,7 +650,14 @@ void diagFramePresented(u32 draws, u64 presentTb) {
     w.present += presentTb;
 #ifdef __ANDROID__
     w.recordFrame(interval);
+    const u64 cpuPrev = w.cpuEnd;
     w.cpuEnd = androidperf::threadCpuNs();
+    if (g_splitTiming && w.cpuEnd >= cpuPrev) {
+        const u64 ns = w.cpuEnd - cpuPrev;
+        ++w.cpuHistogram[std::min<u64>(ns / 500000, w.cpuHistogram.size() - 1)];
+        ++w.cpuFrames;
+        w.cpuOver += ns > 16666667;
+    }
     androidperf::sampleFrame();
     // Use elapsed gameplay work, including scheduler delays. Discount measured guest event
     // waits and bridge synchronization. Long discontinuities are still counted in the log.
@@ -697,6 +715,30 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
          submits ? double(renderer.submitNs - start.submitNs) / 1e6 / double(submits) : 0.0,
          (unsigned long long)submits);
     gfx::logPerfWindow(w.gfxStart, frames);
+    if (g_splitTiming && cpuMs >= 0) {
+        // The game thread's CPU split (all ms/frame). GX command processing is wall time in the
+        // outermost cpRun: the bridge translating the game's commands, plus what it calls -
+        // presenting, the renderer waits counted above and event polling. Renderer waits are
+        // blocked time, not CPU, so CPU in GX processing ~ its wall time minus them; the rest of
+        // the CPU is outside it: the guest's own code, its HLE (audio, timers), input.
+        const auto ms = [&](u64 ticks) { return double(ticks) * 1000.0 / double(kTbClock) / frames; };
+        const double gx = ms(g_gxCmdTb - w.gxCmdAtStart), waits = ms(g_auroraWaitTb - w.auroraWaitAtStart);
+        const double presenting = ms(w.present), polling = ms(g_pollTb - w.pollAtStart);
+        const double gxCpu = std::max(0.0, gx - waits);
+        const double translate = std::max(0.0, gx - waits - presenting - polling);
+        const auto cpuPct = [&](unsigned p) {
+            const unsigned rank = (w.cpuFrames * p + 99) / 100;
+            unsigned seen = 0;
+            for (size_t i = 0; i + 1 < w.cpuHistogram.size(); ++i)
+                if ((seen += w.cpuHistogram[i]) >= rank) return (double(i) + 0.5) * 0.5;
+            return 50.0;
+        };
+        logf("rp5", "game thread split: CPU %.2f = in GX command processing ~%.2f + outside it (guest code, HLE) ~%.2f ms/frame; "
+                     "GX processing %.2f wall = translation ~%.2f + presenting %.2f + event polling %.2f + renderer waits %.2f",
+             cpuMs, gxCpu, std::max(0.0, cpuMs - gxCpu), gx, translate, presenting, polling, waits);
+        logf("rp5", "game thread CPU per frame p50/p90/p99 %.1f/%.1f/%.1f ms, over 16.67 ms %u of %u frames",
+             cpuPct(50), cpuPct(90), cpuPct(99), w.cpuOver, w.cpuFrames);
+    }
 #endif
 }
 

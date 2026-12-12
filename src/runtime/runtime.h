@@ -79,6 +79,13 @@ void diagAppBackground(bool background);
 // gx_bridge.cpp: the game thread's time waiting for Aurora's render thread (syncs, a free frame slot)
 extern u64 g_auroraWaitTb;
 extern u64 g_idleTb;  // time the guest's host thread waited for the next event (idleWait)
+#ifdef __ANDROID__
+// R2_ANDROID_PERF_VERBOSE (profiler.cpp): the game thread's time in GX command processing (the
+// outermost cpRun, gx_fifo.cpp: the bridge's translation plus what it calls - presenting, renderer
+// waits, event polling) and in event polling (gx_bridge.cpp pollEvents)
+extern bool g_splitTiming;
+extern u64 g_gxCmdTb, g_pollTb;
+#endif
 
 // --- time and events ------------------------------------------------------------------
 constexpr u64 kBusClock = 162000000, kCpuClock = 486000000, kTbClock = kBusClock / 4;

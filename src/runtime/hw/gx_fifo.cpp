@@ -248,7 +248,23 @@ void cpUpdateIrq() {
 // Feed the bytes between the CP read and write pointers to the command splitter. With the
 // breakpoint enabled the GP stops when its read pointer reaches it (the game keeps one trailing
 // its own write pointer and moves it from the breakpoint interrupt).
+void cpRunNow();
 void cpRun() {
+#ifdef __ANDROID__
+    // R2_ANDROID_PERF_VERBOSE: wall time of the outermost run (profiler.cpp splits the game thread's CPU)
+    static int depth = 0;
+    if (g_splitTiming && depth == 0) {
+        ++depth;
+        const u64 t0 = tbNow();
+        cpRunNow();
+        g_gxCmdTb += tbNow() - t0;
+        --depth;
+        return;
+    }
+#endif
+    cpRunNow();
+}
+void cpRunNow() {
     if (!(s_cpCr & CR_READ)) return;  // GP FIFO reading disabled
     if (!s_cpEnd || s_cpEnd <= s_cpBase) return;
     int guard = 0;
