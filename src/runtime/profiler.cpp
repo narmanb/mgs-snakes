@@ -35,6 +35,7 @@
 
 #include <aurora/gfx.h>
 
+#include "hw/gx_fifo.h"
 #include "hw/musyx_dsp.h"
 #include "runtime.h"
 #ifdef __ANDROID__
@@ -435,7 +436,7 @@ struct PerfWindow {
     u64 cpuStart = 0, cpuEnd = 0, idleAtLastFrame = 0, auroraWaitAtLastFrame = 0;
     // R2_ANDROID_PERF_VERBOSE: GX command processing and event polling at the start, and each
     // frame's game-thread CPU (0.5 ms bins; frames counted from the window's second one)
-    u64 gxCmdAtStart = 0, pollAtStart = 0;
+    u64 gxCmdAtStart = 0, pollAtStart = 0, gxRunsAtStart = 0, gxBytesAtStart = 0;
     std::array<unsigned, 101> cpuHistogram{};
     unsigned cpuFrames = 0, cpuOver = 0;
     gfx::PerfCounters gfxStart{};
@@ -474,6 +475,8 @@ void perfWindowStart(PerfWindow& w, u64 now) {
     if (g_gxCmdStart) g_gxCmdStart = now;  // (in GX processing now: only what follows is this window's)
     w.gxCmdAtStart = g_gxCmdTb;
     w.pollAtStart = g_pollTb;
+    w.gxRunsAtStart = g_gxRuns;
+    w.gxBytesAtStart = gxStats().bytes;
     w.idleAtLastFrame = g_idleTb;
     w.auroraWaitAtLastFrame = g_auroraWaitTb;
     w.gfxStart = gfx::perfCounters();
@@ -498,7 +501,7 @@ u64 g_idleTb = 0;  // events.cpp idleWait: time the game thread spent waiting fo
 u64 g_auroraWaitTb = 0;
 #ifdef __ANDROID__
 bool g_splitTiming = false;
-u64 g_gxCmdTb = 0, g_pollTb = 0, g_gxCmdStart = 0;
+u64 g_gxCmdTb = 0, g_pollTb = 0, g_gxCmdStart = 0, g_gxRuns = 0;
 #endif
 
 #ifdef _WIN32
@@ -740,8 +743,10 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
             return 50.0;
         };
         logf("rp5", "game thread split: CPU %.2f = in GX command processing ~%.2f + outside it (guest code, HLE) ~%.2f ms/frame; "
-                     "GX processing %.2f wall = translation ~%.2f + presenting %.2f + event polling %.2f + renderer waits %.2f",
-             cpuMs, gxCpu, std::max(0.0, cpuMs - gxCpu), gx, translate, presenting, polling, waits);
+                     "GX processing %.2f wall = translation ~%.2f + presenting %.2f + event polling %.2f + renderer waits %.2f; "
+                     "%.0f GX runs and %.0f KB of commands per frame",
+             cpuMs, gxCpu, std::max(0.0, cpuMs - gxCpu), gx, translate, presenting, polling, waits,
+             double(g_gxRuns - w.gxRunsAtStart) / frames, double(gxStats().bytes - w.gxBytesAtStart) / 1024.0 / frames);
         logf("rp5", "game thread CPU per frame p50/p90/p99 %.1f/%.1f/%.1f ms, over 16.67 ms %u of %u frames",
              cpuPct(50), cpuPct(90), cpuPct(99), w.cpuOver, w.cpuFrames);
     }

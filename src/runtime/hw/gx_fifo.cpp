@@ -8,6 +8,7 @@
 // CALL_DL. The GPU is infinitely fast here: commands run as soon as they are complete.
 #include "gx_fifo.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -251,14 +252,24 @@ void cpUpdateIrq() {
 void cpRunNow();
 void cpRun() {
 #ifdef __ANDROID__
-    // R2_ANDROID_PERF_VERBOSE: wall time of the outermost run (profiler.cpp splits the game thread's CPU)
+    // R2_ANDROID_PERF_VERBOSE: wall time of the outermost run (profiler.cpp splits the game thread's
+    // CPU). It runs for every 32-byte burst, tens of thousands of times a frame, and reading the
+    // clock costs ~150 ns on a Snapdragon 865: every 32nd run is timed, counted 32 times.
     static int depth = 0;
+    static u32 n = 0;
     if (g_splitTiming && depth == 0) {
+        ++g_gxRuns;
         ++depth;
-        g_gxCmdStart = tbNow();
-        cpRunNow();
-        g_gxCmdTb += tbNow() - g_gxCmdStart;  // (the menu's pause runs in here: a window after it starts later)
-        g_gxCmdStart = 0;
+        if ((++n & 31) == 0) {
+            g_gxCmdStart = tbNow();
+            cpRunNow();
+            // (the menu's pause runs in here: a window after it starts later; one run counts at
+            // most 50 ms, 32 times)
+            g_gxCmdTb += std::min<u64>(tbNow() - g_gxCmdStart, kTbClock / 20) * 32;
+            g_gxCmdStart = 0;
+        } else {
+            cpRunNow();
+        }
         --depth;
         return;
     }

@@ -86,6 +86,7 @@ extern u64 g_idleTb;  // time the guest's host thread waited for the next event 
 extern bool g_splitTiming;
 extern u64 g_gxCmdTb, g_pollTb;
 extern u64 g_gxCmdStart;  // the outermost cpRun running since (0: none); a new perf window moves it up
+extern u64 g_gxRuns;      // outermost cpRun calls (one per gather-pipe burst while linked)
 #endif
 
 // --- time and events ------------------------------------------------------------------
