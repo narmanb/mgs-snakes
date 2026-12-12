@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/mman.h>
 #endif
 
@@ -334,6 +335,87 @@ void threadsInit(Ctx*& boot) {
     s_addrSaveContext = symAddr("OSSaveContext");
 }
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+// --- Java calls from guest fibers (runtime.h: callOnHostStack) ------------------------------
+// ART checks a JNI call's frame against the low end of its thread's stack (minus a reserve)
+// and throws StackOverflowError if it is below; on the device every session logged the fiber
+// stacks below the SDL thread's (the fixed addresses are past a 39-bit address space). The
+// exception stays pending; CheckJNI (debuggable builds) then aborts at the next JNI call -
+// Android_JNI_SetCustomCursor from SDL_HideCursor on 2026-12-12 - and in a release build the
+// Java call does not happen. So such calls run on the SDL thread's own stack: below the frames
+// of the root, parked in threadsRun while a fiber runs, where nothing else lives meanwhile.
+extern "C" void r2CallOnStack(void* top, void (*fn)(void*), void* arg);
+asm(R"(
+    .text
+    .p2align 2
+    .globl r2CallOnStack
+    .type r2CallOnStack, %function
+r2CallOnStack:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
+    mov x29, sp
+    .cfi_def_cfa x29, 16
+    mov sp, x0
+    mov x0, x2
+    blr x1
+    mov sp, x29
+    .cfi_def_cfa sp, 16
+    ldp x29, x30, [sp], #16
+    .cfi_def_cfa_offset 0
+    .cfi_restore x29
+    .cfi_restore x30
+    ret
+    .cfi_endproc
+    .size r2CallOnStack, .-r2CallOnStack
+)");
+
+namespace {
+pthread_t s_hostThread{};
+uintptr_t s_hostLo = 0, s_hostHi = 0;  // the SDL thread's stack, [lo, hi)
+bool s_rootParked = false;             // s_root.jb holds the root's place in threadsRun
+
+void hostStackInit() {
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) {
+        logf("thread", "Android: no stack bounds for the SDL thread: Java calls stay on the guest fibers");
+        return;
+    }
+    void* lo = nullptr;
+    size_t size = 0;
+    pthread_attr_getstack(&a, &lo, &size);
+    pthread_attr_destroy(&a);
+    s_hostThread = pthread_self();
+    s_hostLo = uintptr_t(lo);
+    s_hostHi = uintptr_t(lo) + size;
+    logf("thread", "Android: SDL thread stack %p-%p (%zu KiB), fiber stacks at %p: Java calls from fibers move to the former",
+         lo, reinterpret_cast<void*>(s_hostHi), size >> 10, static_cast<void*>(fiberStackRegion()));
+}
+}  // namespace
+
+void callOnHostStack(void (*fn)(void*), void* arg) {
+    const uintptr_t sp = uintptr_t(__builtin_frame_address(0));
+    if (!s_rootParked || !s_hostHi || !pthread_equal(pthread_self(), s_hostThread) || (sp >= s_hostLo && sp < s_hostHi)) {
+        fn(arg);  // not on a guest fiber: the thread's own stack already
+        return;
+    }
+    // below the root's parked frames, with a margin; ART wants room above its own reserve
+    constexpr uintptr_t kMargin = 1024, kNeeded = 256 * 1024;
+    const uintptr_t top = (uintptr_t(s_root.jb.sp()) - kMargin) & ~uintptr_t(15);
+    if (top > s_hostHi || top < s_hostLo + kNeeded) {
+        static int warned = 0;
+        if (warned++ < 4)
+            logf("thread", "Android: the root's stack pointer %p is not inside the SDL thread's stack: a Java call stays on the fiber",
+                 reinterpret_cast<void*>(s_root.jb.sp()));
+        fn(arg);
+        return;
+    }
+    r2CallOnStack(reinterpret_cast<void*>(top), fn, arg);
+}
+#endif
+
 // The main thread from here on: the boot fiber runs the game; whenever a fiber hands control
 // back (threadsYieldToRoot) the root runs what it asked for and continues the current fiber,
 // which after a state load is the one the state was saved on.
@@ -341,6 +423,10 @@ void threadsRun(u32 entry) {
     HostFiber* f = &s_fibers[0];
     f->bootEntry = entry;
     initJb(f);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    hostStackInit();
+    s_rootParked = true;  // (from the first switch on; the root itself runs on that stack)
+#endif
     for (;;) {
         switchStack(&s_root.jb, s_cur);
         if (void (*fn)() = s_rootFn) {

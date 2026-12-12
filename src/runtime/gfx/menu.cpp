@@ -1213,7 +1213,9 @@ void pageBrowse(settings::Settings& s);
 // --- updates (update.cpp): a newer release, its download and install, the restart into it ---
 void infoRow(const char* text, const std::string& value, const char* help, ImU32 col);  // (below)
 void openUrl(const std::string& url) {
-    if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
+    bool opened = false;
+    onHostStack([&] { opened = SDL_OpenURL(url.c_str()); });  // (Android: a Java call; the menu runs on a guest fiber)
+    if (!opened) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
     else logf("menu", "opened %s", url.c_str());
 }
 
@@ -2373,7 +2375,9 @@ void openFolder(const std::string& dir) {
             url += kHex[c & 15];
         }
     }
-    if (!SDL_OpenURL(url.c_str())) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
+    bool opened = false;
+    onHostStack([&] { opened = SDL_OpenURL(url.c_str()); });  // (Android: a Java call; the menu runs on a guest fiber)
+    if (!opened) logf("menu", "cannot open %s: %s", url.c_str(), SDL_GetError());
     else logf("menu", "opened %s", url.c_str());
 }
 
@@ -4478,7 +4482,7 @@ void applyDisplaySettings() {
     applyLetterboxFill();
     if (SDL_Window* w = aurora_get_window()) {
         const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-        if (full != settings::fullscreenNow()) SDL_SetWindowFullscreen(w, settings::fullscreenNow());
+        if (full != settings::fullscreenNow()) onHostStack([&] { SDL_SetWindowFullscreen(w, settings::fullscreenNow()); });  // (Android: Java)
     }
     if (!cinematicSkip()) viSetRate(settings::appliedFps(s.fps));  // (a skip sets it back when it ends)
 }

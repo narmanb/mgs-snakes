@@ -248,7 +248,8 @@ void applyRumble() {  // JoystickAccess held
         if (strength == 0 && cmd == PAD_MOTOR_RUMBLE) cmd = PAD_MOTOR_STOP;
         if (cmd != s_rumbleSent[i]) {
             s_rumbleSent[i] = cmd;
-            PADControlMotor(i, cmd);
+            // (Android: SDL's rumble is a Java call; the game asks for it on a guest fiber)
+            onHostStack([&] { PADControlMotor(i, cmd); });
         }
     }
 }
@@ -1169,7 +1170,7 @@ float scriptMotion(int code) {
 void setRelative(bool on) {
     if (on == s_relative) return;
     s_relative = on;
-    if (SDL_Window* w = aurora_get_window()) SDL_SetWindowRelativeMouseMode(w, on);
+    if (SDL_Window* w = aurora_get_window()) onHostStack([&] { SDL_SetWindowRelativeMouseMode(w, on); });  // (Android: Java)
 }
 
 

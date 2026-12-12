@@ -153,7 +153,13 @@ void aur(u16 sub) {
 u64 s_lastPollTb = 0;
 bool s_pauseRequested = false, s_paused = false;  // (pauseLoop, below)
 
-void pollEvents() {
+void pollEventsNow();
+// Android: SDL's event pump and Aurora's cursor and relative mouse updates call into Java (SDL's
+// cursor, relative mouse and window calls), and so may the menu's event handling: on the SDL
+// thread's own stack, not the guest fiber's (threads.cpp, callOnHostStack).
+void pollEvents() { onHostStack([] { pollEventsNow(); }); }
+
+void pollEventsNow() {
     s_lastPollTb = tbNow();
     touchScriptTick();  // (R2_TOUCH_SCRIPT: test runs)
     const AuroraEvent* e = aurora_update();

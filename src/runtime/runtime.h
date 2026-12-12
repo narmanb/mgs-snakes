@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ctx.h"
@@ -133,6 +134,22 @@ void threadsInit(Ctx*& bootCtx);
 Ctx& curCtx();
 void deliverException(Ctx& c, u32 exc, u32 pc);
 void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg);  // threads.cpp: to that handler(context, arg)
+// Android: ART takes a Java call made below its thread's own stack for a stack overflow (it
+// throws StackOverflowError at once and returns nothing), and the guest fibers' stacks are
+// mapped below the SDL thread's. Anything that may call into Java (SDL's cursor, relative mouse,
+// rumble, URL and window calls; the activity's methods) goes through here: called on a guest
+// fiber, fn runs on the SDL thread's own stack, below the root's parked frames; anywhere else
+// (another thread, before the game starts, other platforms) it is a plain call. fn must return:
+// no fiber switch or save state from inside it.
+#if defined(__ANDROID__) && defined(__aarch64__)
+void callOnHostStack(void (*fn)(void*), void* arg);
+#else
+inline void callOnHostStack(void (*fn)(void*), void* arg) { fn(arg); }
+#endif
+template <class F>
+inline void onHostStack(F&& f) {
+    callOnHostStack([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &f);
+}
 
 // --- devices --------------------------------------------------------------------------
 bool discOpen(const std::string& path);

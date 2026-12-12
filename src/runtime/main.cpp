@@ -243,30 +243,45 @@ struct Call {
         return r;
     }
 };
+// (each on the SDL thread's own stack: the menu calls them on a guest fiber, threads.cpp callOnHostStack)
 std::string callString(const char* name) {
-    Call c(name, "()Ljava/lang/String;");
-    return c.m ? c.str(static_cast<jstring>(c.env->CallStaticObjectMethod(c.cls, c.m))) : std::string();
+    std::string r;
+    onHostStack([&] {
+        Call c(name, "()Ljava/lang/String;");
+        if (c.m) r = c.str(static_cast<jstring>(c.env->CallStaticObjectMethod(c.cls, c.m)));
+    });
+    return r;
 }
 int callIntWithString(const char* name, const std::string& arg) {
-    Call c(name, "(Ljava/lang/String;)I");
-    if (!c.m) return -1;
-    jstring a = c.env->NewStringUTF(arg.c_str());
-    const int r = c.env->CallStaticIntMethod(c.cls, c.m, a);
-    c.env->DeleteLocalRef(a);
-    return c.env->ExceptionCheck() ? -1 : r;
+    int r = -1;
+    onHostStack([&] {
+        Call c(name, "(Ljava/lang/String;)I");
+        if (!c.m) return;
+        jstring a = c.env->NewStringUTF(arg.c_str());
+        const int v = c.env->CallStaticIntMethod(c.cls, c.m, a);
+        c.env->DeleteLocalRef(a);
+        r = c.env->ExceptionCheck() ? -1 : v;
+    });
+    return r;
 }
 void callVoidWithString(const char* name, const std::string& arg) {
-    Call c(name, "(Ljava/lang/String;)V");
-    if (!c.m) return;
-    jstring a = c.env->NewStringUTF(arg.c_str());
-    c.env->CallStaticVoidMethod(c.cls, c.m, a);
-    c.env->DeleteLocalRef(a);
+    onHostStack([&] {
+        Call c(name, "(Ljava/lang/String;)V");
+        if (!c.m) return;
+        jstring a = c.env->NewStringUTF(arg.c_str());
+        c.env->CallStaticVoidMethod(c.cls, c.m, a);
+        c.env->DeleteLocalRef(a);
+    });
 }
 bool callVoid(const char* name) {
-    Call c(name, "()V");
-    if (!c.m) return false;
-    c.env->CallStaticVoidMethod(c.cls, c.m);
-    return !c.env->ExceptionCheck();
+    bool ok = false;
+    onHostStack([&] {
+        Call c(name, "()V");
+        if (!c.m) return;
+        c.env->CallStaticVoidMethod(c.cls, c.m);
+        ok = !c.env->ExceptionCheck();
+    });
+    return ok;
 }
 
 std::string pickDocument() { return callString("pickDisc"); }
