@@ -13,6 +13,10 @@
 #endif
 #include <time.h>
 #include <condition_variable>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <setjmp.h>
+#include <signal.h>
+#endif
 #endif
 
 #include <atomic>
@@ -161,7 +165,82 @@ void eventsInit() {
     std::thread(timerThread).detach();
 }
 #else
+#if defined(__ANDROID__) && defined(__aarch64__)
+// Android: the time base straight from the CPU's system counter. The game thread reads the time
+// tens of thousands of times a frame (mftb, the decrementer, VCOUNT, the event checks, the GX
+// timing); through clock_gettime that was 15-19% of its busy time on a Snapdragon 865. The
+// counter is the one the vDSO reads itself, at a fixed rate (CNTFRQ_EL0). Unlike CLOCK_MONOTONIC
+// it keeps counting while the device sleeps: the guest then sees time jump forward once, as on
+// Windows (QueryPerformanceCounter counts across sleep too); retraces and events restart from it.
+namespace {
+u64 s_cntMul = 0;    // time base ticks per counter tick, 32.32 fixed point; 0: clock_gettime
+u64 s_cntStart = 0;
+inline u64 cntvct() {
+    u64 v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+inline u64 cntfrq() {
+    u64 v;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+sigjmp_buf s_probeJb;
+void probeIll(int) { siglongjmp(s_probeJb, 1); }
+u64 monoNs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return u64(t.tv_sec) * 1000000000ull + u64(t.tv_nsec);
+}
+
+void counterInit() {
+    // the counter must be readable here (the kernel allows it unless the vDSO cannot use it)
+    struct sigaction sa{}, old{};
+    sa.sa_handler = probeIll;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, &old);
+    u64 f = 0;
+    bool ok = false;
+    if (sigsetjmp(s_probeJb, 1) == 0) {
+        f = cntfrq();
+        (void)cntvct();
+        ok = true;
+    }
+    sigaction(SIGILL, &old, nullptr);
+    if (!ok || f < 1000000 || f > 1000000000) {
+        logf("rp5", "time base: clock_gettime (CPU counter %s)", ok ? "rate unusable" : "not readable");
+        return;
+    }
+    // ... and count at its stated rate (compared with CLOCK_MONOTONIC over 2 ms)
+    const u64 n0 = monoNs(), c0 = cntvct();
+    while (monoNs() - n0 < 2000000) {}
+    const u64 n1 = monoNs(), c1 = cntvct();
+    const double rate = double(c1 - c0) * 1e9 / double(n1 - n0);
+    if (rate < double(f) * 0.98 || rate > double(f) * 1.02) {
+        logf("rp5", "time base: clock_gettime (CPU counter runs at %.0f Hz, states %llu)", rate, (unsigned long long)f);
+        return;
+    }
+    // what a read costs each way (the session log)
+    u64 sink = 0;
+    const u64 b0 = monoNs();
+    for (int i = 0; i < 2000; i++) sink += monoNs();
+    const u64 b1 = monoNs();
+    for (int i = 0; i < 2000; i++) sink += cntvct();
+    const u64 b2 = monoNs();
+    asm volatile("" : : "r"(sink));
+    s_cntMul = u64(((unsigned __int128)kTbClock << 32) / f);
+    s_cntStart = cntvct();
+    logf("rp5", "time base: CPU counter at %llu Hz; a read costs %.0f ns (clock_gettime %.0f ns)", (unsigned long long)f,
+         double(b2 - b1) / 2000.0, double(b1 - b0) / 2000.0);
+}
+}  // namespace
+#endif
+
 u64 tbNow() {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (s_cntMul) [[likely]]
+        return u64((unsigned __int128)(cntvct() - s_cntStart) * s_cntMul >> 32);
+#endif
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const u64 ns = u64(t.tv_sec - s_start.tv_sec) * 1000000000ull + u64(t.tv_nsec) - u64(s_start.tv_nsec);
@@ -170,6 +249,9 @@ u64 tbNow() {
 
 void eventsInit() {
     clock_gettime(CLOCK_MONOTONIC, &s_start);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    counterInit();
+#endif
     std::thread([] {
 #ifdef __linux__
         prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
