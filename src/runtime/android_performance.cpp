@@ -236,6 +236,12 @@ void reportWork(int64_t workNs, int64_t targetNs) {
             tids.insert(tids.end(), s_extraTids.begin(), s_extraTids.end());
         }
         s_hintSession = s_hints.create(s_hintManager, tids.data(), tids.size(), targetNs);
+        if (!s_hintSession && tids.size() > 1) {
+            // (Android 13 on the RP5 refused a session with the GX bridge thread in it: the game
+            // thread alone, as before)
+            logf("rp5", "Android performance hint session with %zu threads rejected; the game thread alone", tids.size());
+            s_hintSession = s_hints.create(s_hintManager, &s_tid, 1, targetNs);
+        }
         if (!s_hintSession) {
             s_hintStatus = "session rejected";
             s_hintManager = nullptr;
