@@ -334,6 +334,16 @@ bool memInit() {
              g_base, s_stacks);
     s_guestThread = pthread_self();
     s_haveGuestThread = true;
+#ifdef __ANDROID__
+    // ART's signal chain delivers SIGSEGV on the thread's alternate stack (32 KiB). A VM page
+    // fault runs the game's pager in the handler, which may switch guest threads (fibers) and
+    // fault again: on that small shared stack it would overflow, or a second fault would write over
+    // a suspended handler. Without one the handler runs on the faulting fiber's own 16 MiB stack,
+    // as on Linux.
+    stack_t none{};
+    none.ss_flags = SS_DISABLE;
+    if (sigaltstack(&none, nullptr) != 0) logf("mem", "could not turn off the alternate signal stack (errno %d)", errno);
+#endif
     struct sigaction sa{};
     sa.sa_sigaction = onSegv;
     // SA_NODEFER: a VM page fault runs the game's pager, whose own accesses may fault too
