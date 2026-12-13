@@ -20,7 +20,10 @@
 // Guest memory mapped directly where the recompiled code reads it, VM pages included (vm.cpp):
 // Linux on x86-64, where a 4 KiB page of MEM1 can be mapped anywhere at any time. Windows maps
 // sections in 64 KiB steps and macOS has 16 KiB pages: there the VM region keeps a software TLB.
-#if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && !defined(R2_NO_FASTMEM)
+// Android on AArch64 too where its pages are 4 KiB (R2_ANDROID_FASTMEM: the RP5 builds, CMake).
+#if ((defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__)) ||                       \
+     (defined(__ANDROID__) && defined(__aarch64__) && defined(R2_ANDROID_FASTMEM))) &&            \
+    !defined(R2_NO_FASTMEM)
 #define R2_FASTMEM 1
 #else
 #define R2_FASTMEM 0

@@ -229,6 +229,7 @@ static bool faultWasWrite(const ucontext_t* uc) {
 // stores the compiler makes of a guest access are few (a byte, or a big-endian value with MOVBE; in the
 // builds for older processors a plain MOV, the bytes swapped by the code around it).
 // Anything else stops the program with the function's address.
+#if defined(__x86_64__)
 static bool emulateIoAccess(ucontext_t& uc, u32 guest, bool write) {
     static const int kReg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
@@ -278,6 +279,105 @@ static bool emulateIoAccess(ucontext_t& uc, u32 guest, bool write) {
     }
     return true;
 }
+#elif defined(__aarch64__)
+// AArch64 (Android): the loads and stores of general registers the compiler makes of a guest
+// access - LDR/STR and their byte, halfword and sign-extending forms (scaled, unscaled,
+// register offset, pre- and post-indexed) and LDP/STP of W or X registers. The value in a
+// register is the guest's big-endian bytes as the host loads them (the code around swaps them).
+static bool ioElement(u32 a, int n, u64& raw, bool store) {
+    if (n == 8) {
+        u64 lo = 0, hi = 0;
+        if (store) lo = u32(raw), hi = raw >> 32;
+        if (!ioElement(a, 4, lo, store) || !ioElement(a + 4, 4, hi, store)) return false;
+        if (!store) raw = (hi << 32) | u32(lo);
+        return true;
+    }
+    if (!isIo(a)) {  // (the other half of a pair: plain guest memory)
+        if (isVm(a)) return false;
+        if (store) memcpy(g_base + a, &raw, size_t(n));
+        else raw = 0, memcpy(&raw, g_base + a, size_t(n));
+        return true;
+    }
+    const auto swap = [n](u32 v) { return n == 4 ? __builtin_bswap32(v) : n == 2 ? u32(__builtin_bswap16(u16(v))) : v & 0xFF; };
+    if (store) ioWrite(a, swap(u32(raw)), n);
+    else raw = swap(ioRead(a, n));
+    return true;
+}
+
+static bool emulateIoAccess(ucontext_t& uc, u32 guest, bool write) {
+    auto& m = uc.uc_mcontext;
+    const u32 ins = *reinterpret_cast<const u32*>(m.pc);
+    const auto reg = [&](u32 r) -> u64 { return r == 31 ? 0 : m.regs[r]; };  // (a data register: 31 is zero)
+    const auto baseReg = [&](u32 r) -> u64& { return r == 31 ? m.sp : m.regs[r]; };  // (a base: 31 is SP)
+    const auto setReg = [&](u32 r, u64 v) {
+        if (r != 31) m.regs[r] = v;
+    };
+    const auto extend = [](u64 raw, int n, int signTo) -> u64 {  // signTo: 0 none, 32 or 64
+        if (!signTo || n == 8) return raw;
+        const int sh = 64 - 8 * n;
+        const u64 v = u64(s64(raw << sh) >> sh);
+        return signTo == 32 ? u32(v) : v;
+    };
+    static std::atomic<int> logged{0};
+    const auto note = [&](bool done) {
+        if (logged++ < 12)
+            logf("mem", "%s of hardware register %08X through a pointer in the game's code at %p (%08X)%s", write ? "write" : "read", guest,
+                 (const void*)m.pc, ins, done ? " (done by hand)" : "");
+    };
+    if ((ins & 0x3A000000u) == 0x38000000u && !(ins & (1u << 26))) {  // LDR/STR, one general register
+        const int n = 1 << (ins >> 30);
+        const u32 opc = (ins >> 22) & 3, rt = ins & 31, rn = (ins >> 5) & 31;
+        const bool scaled = (ins >> 24) & 1;
+        int wb = 0;  // 1 post-index, 2 pre-index
+        if (!scaled) {
+            const bool regOffset = (ins >> 21) & 1;
+            const u32 kind = (ins >> 10) & 3;
+            if (regOffset && kind != 2) return note(false), false;
+            if (!regOffset) wb = kind == 1 ? 1 : kind == 3 ? 2 : 0;
+        }
+        bool store = false;
+        int signTo = 0;
+        if (opc == 0) store = true;
+        else if (opc == 2) {
+            if (n == 8) return note(false), false;  // (PRFM)
+            signTo = 64;
+        } else if (opc == 3) {
+            if (n >= 4) return note(false), false;
+            signTo = 32;
+        }
+        u64 raw = store ? reg(rt) : 0;
+        if (!ioElement(guest, n, raw, store)) return note(false), false;
+        if (!store) setReg(rt, n < 8 && !signTo ? u64(u32(raw)) : extend(raw, n, signTo));
+        if (wb) baseReg(rn) += u64(s64(s32(ins << 11) >> 23));  // imm9
+        note(true);
+        m.pc += 4;
+        return true;
+    }
+    if ((ins & 0x3A000000u) == 0x28000000u && !(ins & (1u << 26))) {  // LDP/STP of general registers
+        const u32 opc = ins >> 30, mode = (ins >> 23) & 3, rt = ins & 31, rt2 = (ins >> 10) & 31, rn = (ins >> 5) & 31;
+        const bool load = (ins >> 22) & 1;
+        if (opc == 3 || (opc == 1 && !load)) return note(false), false;
+        const int n = opc == 2 ? 8 : 4;
+        const s64 off = s64(s32(ins << 10) >> 25) * n;  // imm7, scaled
+        const u64 host = baseReg(rn) + u64(mode == 1 ? 0 : off);
+        const u64 at = host - u64(g_base);
+        if (at >= 0x100000000ull) return note(false), false;
+        u64 v[2] = {load ? 0 : reg(rt), load ? 0 : reg(rt2)};
+        for (int i = 0; i < 2; i++)
+            if (!ioElement(u32(at) + u32(i * n), n, v[i], !load)) return note(false), false;
+        if (load) {
+            setReg(rt, opc == 1 ? extend(v[0], 4, 64) : n == 4 ? u64(u32(v[0])) : v[0]);
+            setReg(rt2, opc == 1 ? extend(v[1], 4, 64) : n == 4 ? u64(u32(v[1])) : v[1]);
+        }
+        if (mode == 1 || mode == 3) baseReg(rn) += u64(off);
+        note(true);
+        m.pc += 4;
+        return true;
+    }
+    note(false);
+    return false;
+}
+#endif
 #endif
 
 static void onSegv(int sig, siginfo_t* si, void* ucv) {
@@ -392,6 +492,18 @@ bool memInit() {
              g_base, s_stacks);
     s_guestThread = pthread_self();
     s_haveGuestThread = true;
+#if defined(__ANDROID__) && R2_FASTMEM
+    // ART's signal chain delivers SIGSEGV on the thread's alternate stack (32 KiB). A VM page
+    // fault runs the game's pager in the handler, which may switch guest threads (fibers) and
+    // fault again: on that small shared stack it would overflow, or a second fault would write over
+    // a suspended handler. Without one the handler runs on the faulting fiber's own 16 MiB stack,
+    // as on Linux.
+    stack_t none{};
+    none.ss_flags = SS_DISABLE;
+    if (sigaltstack(&none, nullptr) != 0) logf("mem", "could not turn off the alternate signal stack (errno %d)", errno);
+    if (sysconf(_SC_PAGESIZE) != 4096)
+        fatal("this build maps the game's memory in 4 KiB pages, and this device's pages are %ld bytes", sysconf(_SC_PAGESIZE));
+#endif
     struct sigaction sa{};
     sa.sa_sigaction = onSegv;
     // (the game's pager runs in the handler, on the guest thread's own stack, and may fault itself)

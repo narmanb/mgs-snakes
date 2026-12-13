@@ -275,6 +275,10 @@ endif()
 if(R2_DEBUG_STORES)
     list(APPEND _r2_mem_defs R2_STORE_WATCH=1)
 endif()
+# Android: the RP5 builds map it directly too (4 KiB pages; memory.cpp checks at start)
+if(ANDROID AND R2_ANDROID_RP5 AND R2_FASTMEM)
+    list(APPEND _r2_mem_defs R2_ANDROID_FASTMEM=1)
+endif()
 target_compile_definitions(r2game PUBLIC ${_r2_mem_defs})
 
 # --- rcheevos (RetroAchievements client): extern/rcheevos, MIT ------------------------------
