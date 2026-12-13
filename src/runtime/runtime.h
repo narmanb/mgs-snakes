@@ -103,6 +103,7 @@ bool scheduled(int id);
 void eventsInit();
 void runDueEvents();               // on the guest thread: fire every due event
 void wakeGuest();                  // from any host thread: make the guest poll
+void gfxBridgeService();           // gx_bridge.cpp: at a safepoint, what the bridge thread asked of the game thread
 enum Event : int {
     EV_VI = 0,
     EV_DEC,
@@ -248,6 +249,15 @@ int hudWindowSide(bool* opening = nullptr);
 void setGameAspect(double aspect);  // hle_game.cpp: the game's camera aspect (widescreen)
 // hw.cpp: a display copy to dest lands at this line of the VI's (front or back) frame buffer
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);
+// The VI state a display copy is judged against (the two frame buffers, flips, lines), as of the
+// moment the copy was queued: gx_bridge.cpp's thread translates commands a little later.
+struct ViCopyState {
+    u32 top[2];
+    u32 flips;
+    u32 lines;
+};
+ViCopyState viCopyState();
+bool viLocateCopyIn(const ViCopyState& vi, u32 dest, u32 strideBytes, u32& line, u32& lines);
 // hw.cpp: memory card images (the save importer, dolphin_import.cpp)
 std::string cardImagePath(int slot);                       // the image file of slot A
 std::string cardImagePathFor(const std::string& gameId);   // a release's card image (R2_CARD_A not applied)

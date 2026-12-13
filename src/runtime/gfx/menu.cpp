@@ -4296,6 +4296,7 @@ void noteWidenedAspect(float aspect) {
     static u32 count = 0, next = 0;
     for (u32 i = 0; i < count; i++)
         if (std::abs(list[i] - aspect) < 0.0005f) return;
+    BridgeLock lock;
     list[next] = aspect;
     next = (next + 1) % 8;
     count = std::min<u32>(count + 1, 8);

@@ -9,6 +9,13 @@ namespace rt::gfx {
 // if none was found); without a usable one the launcher asks for it and disc is its choice.
 // discNote: why there is none (shown on the launcher's disc page).
 bool init(int argc, char** argv, std::string& disc, const std::string& discNote);
+// The game thread touching the bridge's or Aurora's state outside the command stream: under the
+// bridge thread's lock (nothing while commands are translated on the game thread itself)
+struct BridgeLock {
+    BridgeLock();
+    ~BridgeLock();
+    bool held = false;
+};
 void vblank();                     // once per emulated retrace (keeps the window responsive)
 u64 frames();                      // frames presented
 std::string stats();               // Aurora's per-frame statistics
@@ -18,6 +25,7 @@ struct PerfCounters {
     u64 cpSyncs = 0, cpSyncTb = 0, tokenSyncs = 0, tokenSyncTb = 0;  // the syncs that waited, by cause
     u64 efbCopies = 0, xfbCopies = 0, xfbReads = 0, xfbReadTb = 0;
     u32 gxWakes = 0, pipelines = 0, queued = 0, skipped = 0, uber = 0;
+    u64 bridgeCpuNs = 0;  // the bridge thread's CPU time (0: commands translated on the game thread)
 };
 PerfCounters perfCounters();
 void logPerfWindow(const PerfCounters& start, double frames);

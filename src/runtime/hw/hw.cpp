@@ -1413,10 +1413,16 @@ u32 viXfbLines() {
     return nonInterlaced ? acv : acv * 2;
 }
 
+ViCopyState viCopyState() { return {{s_viTop[0], s_viTop[1]}, s_viFlips, viXfbLines()}; }
+
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines) {
-    lines = viXfbLines();
+    return viLocateCopyIn(viCopyState(), dest, strideBytes, line, lines);
+}
+
+bool viLocateCopyIn(const ViCopyState& vi, u32 dest, u32 strideBytes, u32& line, u32& lines) {
+    lines = vi.lines;
     if (!strideBytes || !lines) return false;
-    for (u32 base : s_viTop) {
+    for (u32 base : vi.top) {
         if (!base || dest < base) continue;
         const u32 off = dest - base;
         if (off % strideBytes == 0 && off / strideBytes < lines) {

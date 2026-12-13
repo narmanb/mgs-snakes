@@ -19,7 +19,18 @@ GxStats& gxStats();
 // Receives every complete GX command (raw bytes, big-endian), e.g. for a renderer.
 using GxSink = void (*)(const u8* cmd, u32 len);
 void gxSetSink(GxSink sink);
-void gxSetSyncHook(void (*hook)());  // called when the CPU reads the GP's status or pointers
+// Points where the renderer must have caught up with the commands sent so far (gx_bridge.cpp
+// translates them on a thread of its own): cause 0 the end of a run of commands (only hands them
+// over), 1 the CPU reads the GP's status or pointers, 2 a draw done or draw sync token went by,
+// 3 the GP reached its breakpoint (the game's interrupt releases what was queued before it).
+enum GxSyncCause { kGxRunEnd = 0, kGxCpRead = 1, kGxToken = 2, kGxBreakpoint = 3 };
+void gxSetSyncHook(void (*hook)(int cause));
+// The GP's progress as the renderer reaches it: with a hook set, draw done, draw sync tokens and
+// the breakpoint interrupt wait for gxGpReached (on the game thread), as on the console, where the
+// GP runs behind the CPU. Without one they happen as the commands are parsed.
+enum GpEvent { kGpFinish = 0, kGpTokenIrq = 1, kGpToken = 2, kGpBreakpoint = 3 };
+void gxSetGpEventHook(void (*hook)(int what, u32 arg));
+void gxGpReached(int what, u32 arg);
 
 // FIFO registers: CP (0xCC000000) and the PI's CPU FIFO (0xCC00300C-0x14)
 void gxInit();

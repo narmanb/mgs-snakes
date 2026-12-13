@@ -21,7 +21,10 @@ namespace {
 
 GxStats s_stats;
 GxSink s_sink = nullptr;
-void (*s_syncHook)() = nullptr;  // the renderer catches up (the CPU looks at the GP's progress)
+void (*s_syncHook)(int) = nullptr;  // the renderer catches up (gx_fifo.h GxSyncCause)
+// The renderer reports the GP's progress (gx_fifo.h gxSetGpEventHook): draw done, tokens and the
+// breakpoint reach the game when its thread gets to them
+void (*s_gpEventHook)(int what, u32 arg) = nullptr;
 bool s_log = false;
 bool s_wrapLog = false;  // R2_FIFO_WRAP_LOG: CPU FIFO wraps, the FIFO switch's waits
 
@@ -141,6 +144,8 @@ int s_gpFifoSets = 0;  // GP FIFO base writes (GXSetGPFifo)
 void execute(const u8* p, size_t len, int depth) {
     const u8 op = p[0];
     bool known = true;
+    int event = -1;  // a draw done or token (GpEvent)
+    u16 token = 0;
     if (s_cmdLog >= 2 && s_gpFifoSets >= 2 && op != 0x00) {
         char hexb[64] = {};
         for (size_t k = 0; k < len && k < 16; k++) snprintf(hexb + 3 * k, 4, "%02X ", p[k]);
@@ -178,9 +183,12 @@ void execute(const u8* p, size_t len, int depth) {
             const u8 reg = u8(v >> 24);
             if (s_log && (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52))
                 logf("gx", "BP %02X = %06X%s", reg, v & 0xFFFFFF, depth ? " (display list)" : "");
-            if (reg == 0x45 && (v & 2)) peFinish();
-            else if (reg == 0x47) peToken(u16(v), true);
-            else if (reg == 0x48) peToken(u16(v), false);
+            event = reg == 0x45 && (v & 2) ? kGpFinish : reg == 0x47 ? kGpTokenIrq : reg == 0x48 ? kGpToken : -1;
+            token = u16(v);
+            if (!s_gpEventHook) {
+                if (event == kGpFinish) peFinish();
+                else if (event >= 0) peToken(token, event == kGpTokenIrq);
+            }
             break;
         }
         default:
@@ -206,6 +214,12 @@ void execute(const u8* p, size_t len, int depth) {
     }
     // The renderer gets every command, display list contents inline (not the CALL_DL).
     if (s_sink && op != 0x40 && known) s_sink(p, u32(len));
+    if (event >= 0) {
+        if (s_gpEventHook) s_gpEventHook(event, token);  // (after the command: the renderer reaches it there)
+        // (the game sees the draw done or token at its next interrupt check: the renderer has the
+        // commands before it by then)
+        if (s_syncHook) s_syncHook(kGxToken);
+    }
 }
 
 // Commands in a display list run with the current CP state.
@@ -228,6 +242,14 @@ void runDisplayList(u32 addr, u32 size, int depth) {
 constexpr u16 CR_READ = 1 << 0, CR_BP = 1 << 1, CR_OVFINT = 1 << 2, CR_UNFINT = 1 << 3, CR_LINK = 1 << 4,
               CR_BPINT = 1 << 5;
 bool s_bpHit = false;  // CP_SR breakpoint: the GP stopped at the breakpoint
+// ...and the renderer got there too (the interrupt and CP_SR's flag; s_gpEventHook: later)
+bool s_bpReached = false;
+u32 s_bpGen = 0;  // breakpoint hits: a late report of an earlier one is ignored
+void bpRelease() {
+    s_bpHit = false;
+    s_bpReached = false;
+    ++s_bpGen;
+}
 
 // Bytes written but not yet read by the GP (it only lags behind a breakpoint).
 u32 cpDistance() {
@@ -241,7 +263,7 @@ bool cpOverflow() { return cpDistance() > s_cpHi; }
 bool cpUnderflow() { return cpDistance() < s_cpLo; }
 
 void cpUpdateIrq() {
-    const bool on = (s_bpHit && (s_cpCr & CR_BPINT)) || ((s_cpCr & CR_OVFINT) && cpOverflow()) ||
+    const bool on = (s_bpReached && (s_cpCr & CR_BPINT)) || ((s_cpCr & CR_OVFINT) && cpOverflow()) ||
                     ((s_cpCr & CR_UNFINT) && cpUnderflow());
     piSetIrq(PI_CP, on);
 }
@@ -278,13 +300,18 @@ void cpRun() {
 }
 void cpRunNow() {
     if (!(s_cpCr & CR_READ)) return;  // GP FIFO reading disabled
+    bool bpNow = false;  // the breakpoint is reached in this run
     if (!s_cpEnd || s_cpEnd <= s_cpBase) return;
     int guard = 0;
     while (s_cpRp != s_cpWp && guard++ < 1000000) {
         if ((s_cpCr & CR_BP) && s_cpRp == s_cpBp) {
             if (!s_bpHit) {
                 s_bpHit = true;
-                cpUpdateIrq();
+                bpNow = true;
+                if (!s_gpEventHook) {
+                    s_bpReached = true;
+                    cpUpdateIrq();
+                }
             }
             break;
         }
@@ -310,6 +337,8 @@ void cpRunNow() {
         pos += len;
     }
     s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(pos));
+    if (bpNow && s_gpEventHook) s_gpEventHook(kGpBreakpoint, s_bpGen);  // (after the commands before it)
+    if (s_syncHook) s_syncHook(s_bpHit ? kGxBreakpoint : kGxRunEnd);
     cpUpdateIrq();
 }
 
@@ -319,7 +348,16 @@ u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cp
 
 GxStats& gxStats() { return s_stats; }
 void gxSetSink(GxSink sink) { s_sink = sink; }
-void gxSetSyncHook(void (*hook)()) { s_syncHook = hook; }
+void gxSetSyncHook(void (*hook)(int)) { s_syncHook = hook; }
+void gxSetGpEventHook(void (*hook)(int what, u32 arg)) { s_gpEventHook = hook; }
+void gxGpReached(int what, u32 arg) {
+    if (what == kGpFinish) peFinish();
+    else if (what == kGpTokenIrq || what == kGpToken) peToken(u16(arg), what == kGpTokenIrq);
+    else if (what == kGpBreakpoint && s_bpHit && !s_bpReached && arg == s_bpGen) {
+        s_bpReached = true;
+        cpUpdateIrq();
+    }
+}
 void gxInit() {
     s_log = envFlag("R2_GX_LOG");
     s_wrapLog = envFlag("R2_FIFO_WRAP_LOG");
@@ -449,7 +487,7 @@ void gxPiWrite(u32 off, u32 v) {
 // --- CP registers (0xCC000000) ------------------------------------------------------------
 u16 gxCpRead(u32 off) {
     off &= 0x7E;
-    if (s_syncHook) s_syncHook();
+    if (s_syncHook) s_syncHook(kGxCpRead);
     switch (off) {
     case 0x00: {  // status: overflow, underflow, read idle, command idle, breakpoint
         // A GP halted at a breakpoint with commands still behind it is not idle: before moving
@@ -460,7 +498,7 @@ u16 gxCpRead(u32 off) {
         const bool readIdle = s_cpRp == s_cpWp;
         const bool cmdIdle = readIdle || !(s_cpCr & CR_READ);
         return u16((cpOverflow() ? 1 : 0) | (cpUnderflow() ? 2 : 0) | (readIdle ? 4 : 0) | (cmdIdle ? 8 : 0) |
-                   (s_bpHit ? 0x10 : 0));
+                   (s_bpReached ? 0x10 : 0));
     }
     case 0x02: return s_cpCr;
     case 0x30: case 0x32: {  // read-write distance: what is still unread (behind a breakpoint)
@@ -487,7 +525,7 @@ void gxCpWrite(u32 off, u16 v) {
         const u16 old = s_cpCr;
         s_cpCr = v;
         if (s_log && (old ^ v)) logf("gx", "CP_CR %04X (read %d, link %d)", v, v & 1, (v >> 4) & 1);
-        if (!(v & CR_BP)) s_bpHit = false;  // disabling the breakpoint releases the GP
+        if (!(v & CR_BP)) bpRelease();  // disabling the breakpoint releases the GP
         cpUpdateIrq();
         cpRun();
         break;
@@ -511,7 +549,7 @@ void gxCpWrite(u32 off, u16 v) {
     case 0x3C: case 0x3E:
         s_cpBp = regPair(0x3C, 0x3E) & 0x03FFFFE0;
         if (s_bpHit && s_cpRp != s_cpBp) {  // moved: the GP may go on
-            s_bpHit = false;
+            bpRelease();
             cpUpdateIrq();
         }
         if (off == 0x3E) cpRun();
@@ -571,6 +609,7 @@ void gxFifoLoadState(state::Reader& r) {
     r.pod(s_vatB);
     r.pod(s_vatC);
     r.pod(s_bpHit);
+    s_bpReached = s_bpHit;
     r.pod(s_gp);
     r.pod(s_gpLen);
     r.pod(s_gpFifoSets);

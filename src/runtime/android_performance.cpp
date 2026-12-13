@@ -1,3 +1,5 @@
+#include <mutex>
+#include <vector>
 #include "android_performance.h"
 
 #include <android/performance_hint.h>
@@ -24,6 +26,8 @@
 namespace rt::androidperf {
 namespace {
 int s_tid = 0;
+std::vector<int32_t> s_extraTids;  // addThread: in the performance hint session with the game thread
+std::mutex s_extraMu;
 int s_windowSeconds = 30;
 std::array<unsigned, CPU_SETSIZE> s_samples{};
 int s_cpu = -1;
@@ -203,6 +207,19 @@ void startGameThread() {
     logf("rp5", "Android performance hints %s", s_hintStatus);
 }
 
+void addThread(int tid, const char* what) {
+    {
+        std::lock_guard lock(s_extraMu);
+        s_extraTids.push_back(tid);
+    }
+    errno = 0;
+    const int before = getpriority(PRIO_PROCESS, tid);
+    if (enabled("R2_ANDROID_PRIORITY") && errno == 0 && before > -6 && setpriority(PRIO_PROCESS, tid, -6) != 0)
+        logf("rp5", "%s priority request -6 rejected (errno=%d)", what, errno);
+    logf("rp5", "%s thread tid=%d, nice %d -> %d, in the performance hint session", what, tid, before,
+         getpriority(PRIO_PROCESS, tid));
+}
+
 void pauseHints() {
     if (!s_hintSession) return;
     s_hints.close(s_hintSession);
@@ -213,8 +230,12 @@ void pauseHints() {
 void reportWork(int64_t workNs, int64_t targetNs) {
     if (!s_hintManager || workNs <= 0 || targetNs <= 0) return;
     if (!s_hintSession) {
-        const int32_t tid = s_tid;
-        s_hintSession = s_hints.create(s_hintManager, &tid, 1, targetNs);
+        std::vector<int32_t> tids{s_tid};
+        {
+            std::lock_guard lock(s_extraMu);
+            tids.insert(tids.end(), s_extraTids.begin(), s_extraTids.end());
+        }
+        s_hintSession = s_hints.create(s_hintManager, tids.data(), tids.size(), targetNs);
         if (!s_hintSession) {
             s_hintStatus = "session rejected";
             s_hintManager = nullptr;

@@ -568,6 +568,7 @@ void safepoint(Ctx& c, u32 pc) {
     // runtime's own exception / page fault frames) below
     if (state::g_pending) [[unlikely]] state::service(c);
     g_irqPending = 0;
+    gfxBridgeService();  // (the bridge thread may wait for a frame to start or end)
     runDueEvents();
     if (!(c.msr & kMsrEE)) return;
     if (piPending()) {

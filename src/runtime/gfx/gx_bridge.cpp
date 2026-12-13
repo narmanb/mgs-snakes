@@ -30,6 +30,11 @@
 #include <xxhash.h>
 
 #include <atomic>
+#include <mutex>
+#include <thread>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <pthread.h>
+#endif
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/gx/GXCommandList.h>
 
@@ -66,6 +71,9 @@ extern "C" __declspec(dllimport) int __stdcall ShowWindow(void*, int);
 #include "../mods.h"
 #include "tex_dump.h"
 #include "../runtime.h"
+#ifdef __ANDROID__
+#include "../android_performance.h"
+#endif
 #include "../savestate.h"
 #include "../settings.h"
 
@@ -145,6 +153,323 @@ inline u32 be32(const u8* p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u
 void aur(u16 sub) {
     fifo::write_u8(GX_AURORA);
     fifo::write_u16(sub);
+}
+
+// ---------------------------------------------------------------------------------------
+// the bridge thread
+// ---------------------------------------------------------------------------------------
+// Translating the game's commands for Aurora (onCommand: state shadows, arrays, texture hashing,
+// Aurora's FIFO) took ~40% of the game thread's time, all of it in step with the game: the dock
+// on a Snapdragon 865 needed ~25 ms a frame. On a thread of its own it runs alongside the game,
+// as Dolphin's GPU thread does.
+//
+// The game thread still parses the FIFO (gx_fifo.cpp: the CP's pointers and the FIFO switch stay
+// exactly as they were) and appends every command to a ring; the bridge thread translates them
+// in order. What tells the game the GPU has used its memory - draw done, draw sync tokens, the
+// FIFO breakpoint's interrupt - reaches it when the bridge thread gets there (onGpEvent,
+// deliverGpEvents), as on the console, where the GP runs behind the CPU. The game queues a whole
+// frame behind a breakpoint and releases it at once, draw done right after: had the game thread
+// waited there for the bridge, it would have translated nearly every frame itself. Now it builds
+// the next frame meanwhile. A lock covers everything of the bridge's the game thread touches
+// outside the stream (vblank's input and event polling, the HLE hooks, save states, reading the
+// XFB back); the bridge thread holds it a batch at a time. Starting and ending Aurora's frames
+// (SDL, ImGui, the menu, the pause) happens on the game thread: the bridge thread hands it over
+// (runOnMain) and waits.
+//
+// R2_GX_BRIDGE_THREAD=0 translates on the game thread again (the default on Windows and macOS).
+bool s_threaded = false;
+thread_local bool s_isBridge = false;  // (this is the bridge thread)
+std::mutex s_mu;
+std::atomic<bool> s_mainWants{false};  // the game thread is waiting for the lock: the bridge lets it in
+bool s_mainHolds = false;              // (game thread) it holds the lock
+constexpr u64 kRingSize = 16u << 20;   // ~100 frames of this game's commands
+u8* s_ring = nullptr;
+u64 s_wLocal = 0;                      // (game thread) written, published up to s_wpos
+std::atomic<u64> s_wpos{0};            // published by the game thread
+std::atomic<u64> s_rpos{0};            // translated (moves under the lock)
+std::atomic<bool> s_bridgeSleeping{false};
+u64 s_drainedAt = ~0ull;               // ring position up to which Aurora had caught up at a sync
+enum : u32 { kRecCmd = 1, kRecVi = 2, kRecPad = 3, kRecGp = 4 };
+// The GP's progress (draw done, tokens, the breakpoint: gx_fifo.h GpEvent) as the bridge thread
+// reaches it, for the game thread to deliver (gxGpReached) at its next safepoint
+struct GpReached {
+    u32 what, arg;
+};
+constexpr u32 kGpQueue = 256;
+GpReached s_gpQueue[kGpQueue];
+std::atomic<u32> s_gpHead{0}, s_gpTail{0};
+bool s_syncCpReads = false;  // R2_GX_SYNC_CP=1: the bridge catches up whenever the game reads the CP's pointers
+ViCopyState s_viCopy{};                // the VI state queued with the display copy being translated
+std::atomic<int> s_handoff{0};         // 1: the bridge thread waits for runOnMain's function
+void (*s_handoffFn)(u32) = nullptr;
+u32 s_handoffArg = 0;
+bool s_inHandoff = false;              // (game thread) running it
+
+#if defined(__linux__) || defined(__ANDROID__)
+pthread_t s_bridgeThread{};
+#endif
+
+void onCommand(const u8* p, u32 len);
+void gpSync(int cause);
+
+inline void cpuRelax() {
+#if defined(__aarch64__)
+    asm volatile("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// Game thread: run the bridge thread's request, if one waits (at its safepoints, in its waits).
+void serviceMain() {
+    if (s_handoff.load(std::memory_order_acquire) != 1 || s_inHandoff) return;
+    s_inHandoff = true;
+    s_handoffFn(s_handoffArg);
+    s_inHandoff = false;
+    s_handoff.store(0, std::memory_order_release);
+    s_handoff.notify_one();
+}
+
+// Bridge thread: run fn on the game thread (it holds the lock meanwhile: the game thread runs it
+// as if it did) and wait for it.
+void runOnMain(void (*fn)(u32), u32 arg) {
+    s_handoffFn = fn;
+    s_handoffArg = arg;
+    s_handoff.store(1, std::memory_order_seq_cst);
+    wakeGuest();  // (its next safepoint, or its idle wait, looks)
+    for (int spin = 0; s_handoff.load(std::memory_order_acquire); ++spin) {
+        if (spin < 2000) cpuRelax();
+        else s_handoff.wait(1, std::memory_order_acquire);
+    }
+}
+
+// Game thread: the GP's progress the bridge thread reached
+void deliverGpEvents() {
+    u32 tail = s_gpTail.load(std::memory_order_relaxed);
+    while (tail != s_gpHead.load(std::memory_order_acquire)) {
+        const GpReached e = s_gpQueue[tail % kGpQueue];
+        s_gpTail.store(++tail, std::memory_order_release);
+        gxGpReached(int(e.what), e.arg);
+    }
+}
+
+// Translate queued records (the caller holds the lock); at most max of them.
+void processRecords(u32 max) {
+    u64 r = s_rpos.load(std::memory_order_relaxed);
+    const u64 w = s_wpos.load(std::memory_order_acquire);
+    for (u32 n = 0; r != w && n < max; ++n) {
+        const u64 idx = r & (kRingSize - 1);
+        if (kRingSize - idx < 4) {  // (too little room for a header: the writer went on at the start)
+            r += kRingSize - idx;
+            continue;
+        }
+        u32 h;
+        memcpy(&h, s_ring + idx, 4);
+        const u32 type = h >> 28, len = h & 0x0FFFFFFF;
+        const u8* p = s_ring + idx + 4;
+        if (type == kRecCmd) onCommand(p, len);
+        else if (type == kRecVi) memcpy(&s_viCopy, p, sizeof s_viCopy);
+        else if (type == kRecGp) {
+            GpReached e;
+            memcpy(&e, p, sizeof e);
+            if (s_isBridge) {
+                const u32 head = s_gpHead.load(std::memory_order_relaxed);
+                while (head - s_gpTail.load(std::memory_order_acquire) >= kGpQueue) cpuRelax();
+                s_gpQueue[head % kGpQueue] = e;
+                s_gpHead.store(head + 1, std::memory_order_release);
+                wakeGuest();
+            } else {
+                deliverGpEvents();  // (earlier ones the bridge thread reached first)
+                gxGpReached(int(e.what), e.arg);
+            }
+        }
+        r += 4 + len;
+    }
+    s_rpos.store(r, std::memory_order_release);
+}
+
+void publish() {
+    if (s_wLocal == s_wpos.load(std::memory_order_relaxed)) return;
+    s_wpos.store(s_wLocal, std::memory_order_seq_cst);
+    if (s_bridgeSleeping.load(std::memory_order_seq_cst)) s_wpos.notify_one();
+}
+
+// Game thread: take the lock (the bridge finishes its batch first) / give it back.
+void mainLock() {
+    s_mainWants.store(true, std::memory_order_relaxed);
+    for (int spin = 0; !s_mu.try_lock(); ++spin) {
+        serviceMain();
+        if (spin < 4000) cpuRelax();
+        else std::this_thread::yield();
+    }
+    s_mainWants.store(false, std::memory_order_relaxed);
+    s_mainHolds = true;
+}
+void mainUnlock() {
+    s_mainHolds = false;
+    s_mu.unlock();
+}
+
+// Game thread: everything queued so far goes to Aurora (what the bridge thread has not done yet,
+// done here). It returns holding the lock; true: it took it (the caller gives it back).
+bool catchUp() {
+    publish();
+    const bool took = !s_mainHolds;
+    if (took) mainLock();
+    deliverGpEvents();
+    while (s_rpos.load(std::memory_order_relaxed) != s_wpos.load(std::memory_order_relaxed)) processRecords(~0u);
+    return took;
+}
+
+// The bridge's state used by the game thread outside the stream (vblank, HLE hooks): under the
+// lock while the thread runs. (Nothing to do on the bridge thread itself, or in a handoff.)
+struct MainLock {
+    bool held = false;
+    MainLock() {
+        if (!s_threaded || s_isBridge || s_inHandoff || s_mainHolds) return;
+        mainLock();
+        held = true;
+    }
+    ~MainLock() {
+        if (held) mainUnlock();
+    }
+};
+// ...and with everything queued translated first (save states, reading the XFB back)
+struct MainSync {
+    bool held = false;
+    MainSync() {
+        if (!s_threaded || s_isBridge || s_inHandoff) return;
+        held = catchUp();
+    }
+    ~MainSync() {
+        if (held) mainUnlock();
+    }
+};
+
+void bridgeLoop() {
+    s_isBridge = true;
+#if defined(__linux__) || defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "gx bridge");
+#endif
+#ifdef __ANDROID__
+    androidperf::addThread(gettid(), "GX bridge");
+#endif
+    u64 seen = 0;
+    for (;;) {
+        // wait for commands: spin a little (the game sends them in bursts), then sleep
+        for (int spin = 0;; ++spin) {
+            seen = s_wpos.load(std::memory_order_acquire);
+            if (seen != s_rpos.load(std::memory_order_relaxed)) break;
+            if (spin < 3000) {
+                cpuRelax();
+                continue;
+            }
+            s_bridgeSleeping.store(true, std::memory_order_seq_cst);
+            if (s_wpos.load(std::memory_order_seq_cst) == s_rpos.load(std::memory_order_relaxed)) s_wpos.wait(seen);
+            s_bridgeSleeping.store(false, std::memory_order_relaxed);
+            spin = 0;
+        }
+        while (s_mainWants.load(std::memory_order_relaxed)) cpuRelax();
+        std::lock_guard lock(s_mu);
+        processRecords(128);
+    }
+}
+
+// The sink in threaded mode: one record per command.
+u8* ringReserve(u32 bytes) {
+    const auto waitRoom = [](u64 need) {
+        if (s_wLocal + need - s_rpos.load(std::memory_order_acquire) <= kRingSize) return;
+        if (catchUp()) mainUnlock();  // (the bridge thread is far behind: catch up here)
+    };
+    u64 idx = s_wLocal & (kRingSize - 1);
+    if (kRingSize - idx < bytes) {  // no room before the end: go on at the start
+        waitRoom(kRingSize - idx);
+        if (kRingSize - idx >= 4) {
+            const u32 pad = (kRecPad << 28) | u32(kRingSize - idx - 4);
+            memcpy(s_ring + idx, &pad, 4);
+        }
+        s_wLocal += kRingSize - idx;
+        idx = 0;
+    }
+    waitRoom(bytes);
+    u8* p = s_ring + idx;
+    s_wLocal += bytes;
+    return p;
+}
+void putRecord(u32 type, const void* data, u32 len) {
+    u8* r = ringReserve(4 + len);
+    const u32 h = (type << 28) | len;
+    memcpy(r, &h, 4);
+    memcpy(r + 4, data, len);
+}
+
+void queueCommand(const u8* p, u32 len) {
+    if (s_handoff.load(std::memory_order_relaxed)) serviceMain();
+    if (p[0] == 0x61 && p[1] == 0x52) {  // a copy: decided against the VI as it is now
+        const ViCopyState vi = viCopyState();
+        putRecord(kRecVi, &vi, sizeof vi);
+    }
+    if (len + 4 > kRingSize / 4) {  // (larger than any this game sends: translated here)
+        const bool took = catchUp();
+        onCommand(p, len);
+        if (took) mainUnlock();
+        return;
+    }
+    putRecord(kRecCmd, p, len);
+    if (s_wLocal - s_wpos.load(std::memory_order_relaxed) >= 8192) publish();
+}
+
+// gx_fifo.cpp's sync points (GxSyncCause)
+void onGxSync(int cause) {
+    if (!s_threaded) {
+        if (cause == kGxCpRead) gpSync(1);  // (draw done and tokens: onCommand syncs itself)
+        return;
+    }
+    if (s_inHandoff || s_isBridge) return;
+    if (cause == kGxRunEnd) {
+        publish();
+        serviceMain();
+        deliverGpEvents();
+        return;
+    }
+    // Draw done, tokens and the breakpoint reach the game as the bridge thread gets to them
+    // (onGpEvent): the game waits for them as it would for the console's GP. The CP's pointers are
+    // the parser's: the game reads them to manage its FIFOs, not to reuse memory.
+    if (cause != kGxCpRead || !s_syncCpReads) return;
+    // CP reads come in fours (GXGetFifoPtrs) and many times a frame: nothing sent since the last
+    // sync, nothing to wait for
+    if (cause == kGxCpRead && s_wLocal == s_drainedAt) return;
+    if (cause != kGxCpRead && s_wLocal == s_rpos.load(std::memory_order_acquire)) return;
+    const bool took = catchUp();
+    if (cause == kGxCpRead) gpSync(1);  // (a token's own sync ran in onCommand)
+    if (cause != kGxBreakpoint) s_drainedAt = s_wLocal;
+    if (took) mainUnlock();
+}
+
+void onGpEvent(int what, u32 arg) {
+    const GpReached e{u32(what), arg};
+    putRecord(kRecGp, &e, sizeof e);
+    publish();
+}
+
+void startBridgeThread() {
+    s_ring = static_cast<u8*>(malloc(kRingSize));
+    if (!s_ring) {
+        logf("gfx", "bridge thread: no memory for its ring; translating on the game thread");
+        return;
+    }
+    s_threaded = true;
+    s_syncCpReads = envFlag("R2_GX_SYNC_CP");
+    gxSetSink(queueCommand);
+    gxSetGpEventHook(onGpEvent);
+    std::thread t(bridgeLoop);
+#if defined(__linux__) || defined(__ANDROID__)
+    s_bridgeThread = t.native_handle();
+#endif
+    t.detach();  // (it runs until the process ends: quit() leaves without teardown)
+    logf("gfx", "GX commands translated on a thread of their own (R2_GX_BRIDGE_THREAD=0: on the game thread)");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -332,9 +657,19 @@ void gpSync(int cause = 0) {
 #endif
     }
 }
-void gpSyncCpRead() { gpSync(1); }
 
+void ensureFrameNow();
+// (the bridge thread: on the game thread, SDL's and ImGui's)
 void ensureFrame() {
+    if (s_inFrame) return;
+    if (s_isBridge) {
+        runOnMain([](u32) { ensureFrameNow(); }, 0);
+        return;
+    }
+    ensureFrameNow();
+}
+
+void ensureFrameNow() {
     if (s_inFrame) return;
     pollEvents();
     const u64 t0 = tbNow();
@@ -492,7 +827,18 @@ void pauseLoop() {
 
 // repeat: the frame showed no new picture (a picture the VI never showed was left out of the XFB):
 // not counted as a presented frame in the session log's figures
+void endFrameNow(bool repeat);
 void endFrame(bool repeat = false) {
+    if (!s_inFrame) return;
+    if (s_isBridge) {
+        fifo::drain();  // (Aurora's worker catches up here: the game thread does not wait for it)
+        runOnMain([](u32 r) { endFrameNow(r != 0); }, repeat);
+        return;
+    }
+    endFrameNow(repeat);
+}
+
+void endFrameNow(bool repeat) {
     if (!s_inFrame) return;
     menuDraw();
     touchDraw();
@@ -1807,6 +2153,7 @@ void tileFrameEnd() {
 float s_xfbScaleX = 1.f;
 void setXfbScaleX(float scale) {
     if (scale == s_xfbScaleX) return;
+    MainLock lock;
     s_xfbScaleX = scale;
     logf("gfx", "VI horizontal scale %.3f", scale);
     if (s_enabled) AuroraSetXfbScaleX(scale);
@@ -1814,6 +2161,7 @@ void setXfbScaleX(float scale) {
 
 void setMenuTiling(bool on) {
     if (on == s_menuTiling) return;
+    MainLock lock;
     s_menuTiling = on;
     s_tileTex.clear();
     s_tileRun.clear();
@@ -2033,7 +2381,9 @@ void onCommand(const u8* p, u32 len) {
             const u32 dest = (s_bp[0x4B] & 0xFFFFFF) << 5, stride = (s_bp[0x4D] & 0x3FF) * 32;
             const u32 h = ((s_bp[0x4A] >> 10) & 0x3FF) + 1;
             u32 line = 0, lines = 0;
-            const bool shown = disp && viLocateCopy(dest, stride, line, lines);
+            if (!s_threaded) s_viCopy = viCopyState();  // (threaded: the VI as the copy was queued)
+            const ViCopyState& vi = s_viCopy;
+            const bool shown = disp && viLocateCopyIn(vi, dest, stride, line, lines);
             const bool clears = v & (1u << 11);
             // A repeat updates the other XFB for CPU reads without presenting another frame.
             const bool repeated = shown && s_efbFresh && s_frameDraws == 0;
@@ -2061,8 +2411,8 @@ void onCommand(const u8* p, u32 len) {
             // at the opening's start - and what was dropped were the last draws, the picture shown.)
             bool hiddenPicture = false;
             if (completes) {
-                const u32 flips = viFlipCount();
-                hiddenPicture = dest == s_lastPictureDest && flips == s_lastPictureFlips && dest != viFrontBuffer() &&
+                const u32 flips = vi.flips;
+                hiddenPicture = dest == s_lastPictureDest && flips == s_lastPictureFlips && dest != vi.top[0] &&
                                 s_hiddenRun < 120 && s_frameDraws < 40000;
                 s_lastPictureDest = dest;
                 s_lastPictureFlips = flips;
@@ -2303,7 +2653,14 @@ void logCallback(AuroraLogLevel level, const char* module, const char* message, 
 
 #ifdef __ANDROID__
 PerfCounters perfCounters() {
+    MainLock lock;
     auto perf = s_androidPerf;
+    if (s_threaded) {
+        clockid_t id;
+        timespec t{};
+        if (pthread_getcpuclockid(s_bridgeThread, &id) == 0 && clock_gettime(id, &t) == 0)
+            perf.bridgeCpuNs = u64(t.tv_sec) * 1'000'000'000ull + u64(t.tv_nsec);
+    }
     perf.gxWakes = fifo::worker_wakes();
     if (const auto* stats = aurora_get_stats()) {
         // Aurora's GX and compile workers update these counters atomically.
@@ -2323,7 +2680,8 @@ void logPerfWindow(const PerfCounters& start, double frames) {
     logf("rp5", "EFB=%s, vsync=%s, GX=%s, ubershaders=%s, precompile=%s, MSAA=%d, "
                  "GX drain %.2f ms/frame (%llu calls), %.1f GX wake signals/frame, begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
                  "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u; "
-                 "syncs that waited for the renderer: on CP reads %.1f/frame %.2f ms/frame, on draw done/tokens %.1f/frame %.2f ms/frame",
+                 "syncs that waited for the renderer: on CP reads %.1f/frame %.2f ms/frame, on draw done/tokens %.1f/frame %.2f ms/frame; "
+                 "GX bridge thread %s, its CPU %.2f ms/frame",
          settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
          s_gxThread ? "threaded" : "inline", uber == 2 ? "forced" : uber ? "hybrid" : "off",
          config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
@@ -2333,7 +2691,8 @@ void logPerfWindow(const PerfCounters& start, double frames) {
          (unsigned long long)(perf.xfbReads - start.xfbReads), ms(perf.xfbReadTb - start.xfbReadTb),
          perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber,
          double(perf.cpSyncs - start.cpSyncs) / frames, ms(perf.cpSyncTb - start.cpSyncTb) / frames,
-         double(perf.tokenSyncs - start.tokenSyncs) / frames, ms(perf.tokenSyncTb - start.tokenSyncTb) / frames);
+         double(perf.tokenSyncs - start.tokenSyncs) / frames, ms(perf.tokenSyncTb - start.tokenSyncTb) / frames,
+         s_threaded ? "on" : "off", double(perf.bridgeCpuNs - start.bridgeCpuNs) / 1e6 / frames);
 }
 #endif
 
@@ -2485,7 +2844,13 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     s_enabled = true;
     if (s_xfbScaleX != 1.f) AuroraSetXfbScaleX(s_xfbScaleX);  // set before Aurora was up
     gxSetSink(onCommand);
-    gxSetSyncHook(gpSyncCpRead);
+    gxSetSyncHook(onGxSync);
+#if defined(_WIN32) || defined(__APPLE__)
+    constexpr bool kThreadDefault = false;
+#else
+    constexpr bool kThreadDefault = true;
+#endif
+    if (getenv("R2_GX_BRIDGE_THREAD") ? envFlag("R2_GX_BRIDGE_THREAD") : kThreadDefault) startBridgeThread();
     return true;
 }
 
@@ -2525,6 +2890,7 @@ static void scriptedShots();
 void vblank() {
     s_vblanks++;
     if (!s_enabled) return;
+    MainLock lock;  // (input, touch, events and the menu's state: the bridge thread's too)
     scriptedResize();
     hotkeys::tick();  // (before the game's input: a hotkey's buttons are muted for it)
     input::poll();
@@ -2541,6 +2907,7 @@ void requestPause() {
 }
 
 std::string stats() {
+    MainLock lock;
     const AuroraStats* st = aurora_get_stats();
     if (!st) return {};
     char b[320];
@@ -2655,6 +3022,7 @@ static void scriptedShots() {
 
 // Guest XFB memory stores native-resolution Y0 Cb Y1 Cr pairs.
 void readXfbToRam(u32 addr, u32 width, u32 height) {
+    MainSync sync;  // (the copy it reads back, translated)
     clearCodecPicture();
     if (!s_enabled || !s_xfb || !width || !height || (width & 1) || width > 1024 || height > 1024) return;
     auto* dest = physPtr(addr, width * height * 2);
@@ -2719,6 +3087,7 @@ void readXfbToRam(u32 addr, u32 width, u32 height) {
 
 void codecSnapshotWritten(u32 addr, u32 width, u32 height, bool black) {
     if (!s_enabled) return;
+    MainSync sync;
     addr &= 0x3FFFFFFF;
     s_codecSnapshotAddr = addr;
     if (black) clearCodecPicture();
@@ -2786,9 +3155,14 @@ bool replayedBp(u32 reg) {
 }
 }  // namespace
 
-void gpuDrain() { gpSync(); }
+void gpuDrain() {
+    MainSync sync;
+    deliverGpEvents();
+    gpSync();
+}
 
 void bridgeSaveState(state::Writer& w) {
+    MainSync sync;
     w.section("GFX ");
     w.pod(s_bp);
     w.pod(s_bpValid);
@@ -2805,6 +3179,7 @@ void bridgeSaveState(state::Writer& w) {
 }
 
 void bridgeLoadState(state::Reader& r) {
+    MainSync sync;
     r.section("GFX ");
     r.pod(s_bp);
     r.pod(s_bpValid);
@@ -2823,6 +3198,7 @@ void bridgeLoadState(state::Reader& r) {
 
 void bridgeAfterLoad() {
     if (!s_enabled) return;
+    MainSync sync;
     clearCodecPicture();
     const u32 mask = s_bpMask;
     s_bpMask = 0xFFFFFF;
@@ -2878,3 +3254,20 @@ void bridgeAfterLoad() {
 bool vsyncAtStart() { return s_vsyncAtStart; }
 
 }  // namespace rt::gfx
+
+namespace rt {
+void gfxBridgeService() {
+    gfx::serviceMain();
+    gfx::deliverGpEvents();
+}
+namespace gfx {
+BridgeLock::BridgeLock() {
+    if (!s_threaded || s_isBridge || s_inHandoff || s_mainHolds) return;
+    mainLock();
+    held = true;
+}
+BridgeLock::~BridgeLock() {
+    if (held) mainUnlock();
+}
+}  // namespace gfx
+}  // namespace rt
