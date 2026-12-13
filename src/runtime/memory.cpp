@@ -308,7 +308,7 @@ static bool emulateIoAccess(ucontext_t& uc, u32 guest, bool write) {
     auto& m = uc.uc_mcontext;
     const u32 ins = *reinterpret_cast<const u32*>(m.pc);
     const auto reg = [&](u32 r) -> u64 { return r == 31 ? 0 : m.regs[r]; };  // (a data register: 31 is zero)
-    const auto baseReg = [&](u32 r) -> u64& { return r == 31 ? m.sp : m.regs[r]; };  // (a base: 31 is SP)
+    const auto baseReg = [&](u32 r) -> decltype(m.sp)& { return r == 31 ? m.sp : m.regs[r]; };  // (a base: 31 is SP)
     const auto setReg = [&](u32 r, u64 v) {
         if (r != 31) m.regs[r] = v;
     };
