@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "runtime.h"
+#include "gen.h"
 #include "table.h"
 #include "code_patch.h"
 #include "hw/gx_fifo.h"
@@ -44,7 +45,13 @@ void tableInit() {
         i = j;
     }
     for (const FuncEntry* e = g_origTable; e->fn; e++) s_orig.push_back({e->addr, e->fn});
+    // the game's own code (its module): calls through pointers look there first (gen.h callPtr)
+    for (Region& r : s_regions)
+        if (isVm(r.base) && r.end - r.base > g_callBytes) g_callTab = r.fns.data(), g_callBase = r.base, g_callBytes = r.end - r.base;
 }
+
+GuestFn* g_callTab = nullptr;
+u32 g_callBase = 0, g_callBytes = 0;
 
 GuestFn lookupFn(u32 addr) {
     for (auto& r : s_regions)
@@ -70,6 +77,40 @@ void dispatch(Ctx& c, u32 addr) {
     interpret(c, addr);
 }
 
+void strayJump(Ctx& c, u32 target, u32 pc) {
+    static int n = 0;
+    if (n++ < 16) logf("cpu", "jump table at %08X: %08X is not one of its targets; interpreted from there", pc, target);
+    dispatch(c, target);
+}
+
+void coldSave(const Ctx& c, SavedRegs& s) {
+    s.r1 = c.r[1];
+    memcpy(s.r, c.r + 14, sizeof s.r);
+    memcpy(s.f, c.f + 14, sizeof s.f);
+    memcpy(s.p, c.ps1 + 14, sizeof s.p);
+    memcpy(s.cr, c.cr + 2, sizeof s.cr);
+}
+void coldBack(Ctx& c, const SavedRegs& s) {
+    c.r[1] = s.r1;
+    memcpy(c.r + 14, s.r, sizeof s.r);
+    memcpy(c.f + 14, s.f, sizeof s.f);
+    memcpy(c.ps1 + 14, s.p, sizeof s.p);
+    memcpy(c.cr + 2, s.cr, sizeof s.cr);
+}
+
+// --- guest memory the recompiled code does not reach directly (gen.h) ---------------------------------
+u64 ldSlow(u32 a, int size) {
+    if (size == 8) return rd64(a);
+    if (size == 4) return rd32(a);
+    return size == 2 ? rd16(a) : rd8(a);
+}
+void stSlow(u32 a, u64 v, int size) {
+    if (size == 8) wr64(a, v);
+    else if (size == 4) wr32(a, u32(v));
+    else if (size == 2) wr16(a, u32(v));
+    else wr8(a, u32(v));
+}
+
 static u32 s_ring[64];
 static volatile u32 s_ringPos;
 static std::vector<u32> s_logFns;  // R2_LOGFN=addr,addr,...
@@ -79,8 +120,17 @@ static u32 s_watchValLo = 0, s_watchValHi = 0;  // R2_WATCH_VALUE: 32-bit stores
 static double s_watchValFrom = 0;
 static u32 s_watchValMinAddr = 0;
 bool g_watch = false;
+// R2_STAGE=<from>:<to> (tests): the game loads stage <to> where it would load <from> (a new game loads
+// demo01a; "ending" is the closing messages, the staff roll and the results). StageNameSet takes the
+// name from its caller's copy, 40 bytes: changed there. Every later load of <from> is left alone.
+static std::string s_stageFrom, s_stageTo;
+static u32 s_stageFn = 0;
 
 void debugInit() {
+#ifndef R2_STORE_WATCH
+    if (getenv("R2_WATCH") || getenv("R2_WATCH_VALUE") || getenv("R2_WATCH_PTR"))
+        logf("watch", "only the runtime's own writes are seen: this build's recompiled code does not report its stores (configure with -DR2_DEBUG_STORES=ON)");
+#endif
     if (const char* v = getenv("R2_LOGFN")) {  // addr[@lr],...: @lr logs only calls returning there
         for (const char* p = v; *p;) {
             s_logFns.push_back(u32(strtoul(p, const_cast<char**>(&p), 16)));
@@ -90,6 +140,11 @@ void debugInit() {
             while (*p == ',' || *p == ' ') p++;
         }
         if (!s_logFns.empty()) g_trace = true;
+    }
+    if (const char* v = getenv("R2_STAGE")) {
+        const std::string spec = v;
+        if (const size_t colon = spec.find(':'); colon != std::string::npos && spec.size() - colon < 40)
+            s_stageFrom = spec.substr(0, colon), s_stageTo = spec.substr(colon + 1);
     }
     if (const char* v = getenv("R2_WATCH")) {
         char* end = nullptr;
@@ -172,12 +227,28 @@ bool fnEntry(Ctx& c, u32 addr, u32 index) {
     return false;
 }
 
+void debugRegionChosen() {
+    if (!s_stageTo.empty() && (s_stageFn = gameSym("StageNameSet")))
+        for (u32 i = 0; i < g_funcCount; i++)
+            if (g_funcTable[i].addr == s_stageFn) g_fnFlags[i] |= kFnTraced;
+}
+
 void traceFlagsApply() {
     if (!g_trace) return;
     for (u32 i = 0; i < g_funcCount; i++) g_fnFlags[i] |= kFnTraced;
 }
 
+static void stageSwap(const Ctx& c) {  // R2_STAGE
+    if (s_stageTo.empty() || !isMem1(c.r[4])) return;
+    for (size_t i = 0; i <= s_stageFrom.size(); i++)
+        if (rd8(c.r[4] + u32(i)) != (i < s_stageFrom.size() ? u8(s_stageFrom[i]) : 0)) return;
+    logf("state", "test: stage %s instead of %s", s_stageTo.c_str(), s_stageFrom.c_str());
+    for (size_t i = 0; i <= s_stageTo.size(); i++) wr8(c.r[4] + u32(i), i < s_stageTo.size() ? u8(s_stageTo[i]) : 0);
+    s_stageTo.clear();
+}
+
 void traceEnter(Ctx& c, u32 addr) {
+    if (addr == s_stageFn && addr) [[unlikely]] stageSwap(c);
     c.curFn = addr;
     s_ring[s_ringPos & 63] = addr;
     s_ringPos = s_ringPos + 1;
@@ -374,21 +445,22 @@ static inline s32 sext6(u32 v) { return (v & 0x20) ? s32(v | ~0x3Fu) : s32(v); }
 
 // GQR scale fields (6-bit signed exponents) -> 2^-e for loads, 2^e for stores. A table: ldexp
 // was a hot spot (psq_l runs for most float loads in the game's vector code).
-struct QuantScales {
-    float load[64], store[64];
-    QuantScales() {
-        for (u32 i = 0; i < 64; i++) {
-            load[i] = std::ldexp(1.0f, -sext6(i));
-            store[i] = std::ldexp(1.0f, sext6(i));
-        }
+QuantScales::QuantScales() {
+    for (u32 i = 0; i < 64; i++) {
+        load[i] = std::ldexp(1.0f, -sext6(i));
+        store[i] = std::ldexp(1.0f, sext6(i));
     }
-};
-static const QuantScales s_quant;
+}
+const QuantScales g_quant;
+
+void gqr0Changed(u32 v) {
+    fatal("GQR0 set to %08X: the recompiled code takes it for plain floats (gen.h setGqr0)", v);
+}
 
 void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
     const u32 type = (gqr >> 16) & 7;
     double p0, p1 = 1.0;
-    const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+    const float scale = g_quant.load[(gqr >> 24) & 0x3F];
     switch (type) {
     case 4:
         p0 = float(rd8(a)) * scale;
@@ -426,7 +498,7 @@ static T quantize(double v, float scale) {
 
 void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
     const u32 type = gqr & 7;
-    const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+    const float scale = g_quant.store[(gqr >> 8) & 0x3F];
     const double p0 = c.f[fs], p1 = c.ps1[fs];
     switch (type) {
     case 4:

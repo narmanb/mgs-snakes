@@ -114,3 +114,12 @@
 # game flag 16 or 128 is set, else the phase - into the radar + 0xA4, and 7F2ED0DC (called only from it)
 # reads the phase too.
 7F2ED71C RadarUpdate             # USA 7F2ED5A8: code 7F2ED5A8+0 -> 7F2ED71C+0 (unique, same)
+# The staff roll (stage "ending"): its object (made in 7F0F9538) holds the text's next character at +0x598,
+# the lines' position at +0x5A0, its own clock at +0x5CC (frames) / +0x5D0 (retraces); 7F0F8C24 reads the markup
+7F0F935C StaffRollUpdate         # USA 7F0F9204: code 7F0F9204+0 -> 7F0F935C+0 (unique, same)
+7F0121F0 StageNameSet            # USA 7F0121F0: code 7F0121F0+0 -> 7F0121F0+0 (order-diff, aligned 0.95)
+# zlib 1.1.3, built into the game module (its version and error strings are in the data): the stage files' packing.
+# inflate 7F2F2210, inflateInit_ 7F2F21E4, inflateReset 7F2F1FEC, inflateEnd 7F2F2064; z_stream is 44 bytes (no allocator
+# fields). Callers: the stage loader 7F0FD158, and 7F197564 / 7F19760C, which count on a call taking all of its input
+7F2F1D0C ZInflateFast            # USA 7F2F1B98: code 7F2F1B98+0 -> 7F2F1D0C+0 (unique, same)
+7F2F03CC ZAdler32                # USA 7F2F0258: code 7F2F0258+0 -> 7F2F03CC+0 (unique, same)

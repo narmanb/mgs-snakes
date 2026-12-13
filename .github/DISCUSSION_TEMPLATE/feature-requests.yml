@@ -1,5 +1,3 @@
-name: Feature request
-description: An idea for Twin Snakes Recomp, such as an option, a control, a graphics or sound setting, or support for something.
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -7,11 +5,13 @@ body:
       value: |
         Thanks for the idea! Twin Snakes Recomp runs the game's own code, so requests about the PC side (settings, controls, displays, mods) are the easiest to add; changes to the game itself are case by case.
 
+        If someone asked for it already, upvote theirs (the arrow at its top left) and add what you'd like there: the most upvoted ideas come first. Something that doesn't work is a bug: report it on [Issues](https://github.com/gminustwo/mgs-snakes/issues/new/choose).
+
   - type: textarea
     id: idea
     attributes:
       label: What would you like?
-      description: What it should do, and where you'd expect to find it (a menu page, a button, a setting).
+      description: What it should do, and where you'd expect to find it (the launcher, the F1 menu and which tab, a button, a setting).
     validations:
       required: true
 
@@ -25,5 +25,5 @@ body:
     id: version
     attributes:
       label: Twin Snakes Recomp version
-      description: Shown under the menu's title (F1, or the controller's Back / Select button).
-      placeholder: "0.1.0"
+      description: Shown under the menu's title (F1, or the controller's Back / Select button), e.g. "VERSION 1.1.2".
+      placeholder: "1.1.2"

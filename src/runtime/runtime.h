@@ -19,7 +19,8 @@ std::string describeAddr(u32 addr);
 bool envFlag(const char* name);
 std::string traceRing(int n);  // recent guest function entries (R2_TRACE)
 void printTraceRing(FILE* f, int n);
-void debugInit();  // R2_LOGFN, R2_WATCH
+void debugInit();  // R2_LOGFN, R2_WATCH, R2_STAGE
+void debugRegionChosen();  // after selectRegion: R2_STAGE's function in that release
 void dumpThreads();  // guest OSThread list (debugging)
 u32 peekGuest32(u32 a);  // a guest word without faulting (VM pages not mapped read as 0)
 std::string guestBacktrace();  // threads.cpp: the running guest thread's call chain (fatal errors)
@@ -36,6 +37,10 @@ constexpr u32 kLockedCache = 0xE0000000, kLockedCacheSize = 0x4000;
 // it): enlarged copies of tables the game sizes for its 4:3 view (hle_game.cpp, port tables).
 // Committed at start and saved in states.
 constexpr u32 kPortArena = 0x8F000000, kPortArenaSize = 0x80000;
+// The game's pager runs on a stack of its own, after the arena (vm.cpp pageFault): a page fault
+// comes in the middle of a recompiled function, whose stack pointer may be in a host register only
+constexpr u32 kPagerStack = kPortArena + kPortArenaSize, kPagerStackSize = 0x10000;
+constexpr u32 kPortMapped = kPortArenaSize + kPagerStackSize;
 // The game's heap extension: 8 MiB of RAM right after MEM1 (physical 0x01800000-0x01FFFFFF,
 // cached 0x81800000 and uncached 0xC1800000, mapped with MEM1 like a 32 MiB console), which the
 // game is never told about (0x80000028 says 24 MiB) and only gets for an allocation its full
@@ -47,6 +52,9 @@ bool memInit();
 inline bool isMem1(u32 a) { return (a >= 0x80000000u && a < 0x80000000u + kMem1Mapped) || (a >= 0xC0000000u && a < 0xC0000000u + kMem1Mapped); }
 // Physical address (as DMA engines see it) -> host pointer into MEM1, or nullptr.
 u8* physPtr(u32 phys, u32 len);
+#if R2_FASTMEM
+int mem1Fd();  // the memfd MEM1 is mapped from (vm.cpp maps its pages into the VM region)
+#endif
 // game_text.cpp: guest memory the port keeps below arena high for rewritten game texts (main.cpp sets it)
 inline constexpr u32 kTextScratchSize = 0x4000;
 extern u32 g_textScratch;
@@ -55,11 +63,7 @@ void gameTextNoteTexture(u32 fmt, u32 w, u32 h, const u8* data, u32 bytes);
 
 // --- VM region (vm.cpp) ---------------------------------------------------------------
 void vmFlushAll();
-// RT_VM_FASTMEM (memory.cpp): a VM page at g_base + ea onto MEM1 frame phys (prot: 0 none, 1 read,
-// 2 read and write); the whole VM region unmapped
-void vmHostMap(u32 ea, u32 phys, int prot);
-void vmHostUnmapAll();
-void vmFault(u32 a, bool write);  // vm.cpp: the handler's side
+void vmCheckMappings();  // R2_VM_CHECK=1: the direct mappings against the page table
 void vmSetSdr1(u32 v);
 void vmAramReport();  // R2_VM_SLOTS: the game's ARAM swap slots
 // a VM address's host byte without running the game's pager (null: the page is not in memory);
@@ -148,7 +152,8 @@ void decAck();
 void threadsInit(Ctx*& bootCtx);
 Ctx& curCtx();
 void deliverException(Ctx& c, u32 exc, u32 pc);
-void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg);  // threads.cpp: to that handler(context, arg)
+// threads.cpp: to that handler(context, arg); sp: the stack it runs on (0: the interrupted code's)
+void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg, u32 sp = 0);
 // Android: ART takes a Java call made below its thread's own stack for a stack overflow (it
 // throws StackOverflowError at once and returns nothing), and the guest fibers' stacks are
 // mapped below the SDL thread's. Anything that may call into Java (SDL's cursor, relative mouse,
@@ -237,6 +242,7 @@ bool cinematicSkip();                         // hle_game.cpp: a cinematic is be
 bool gameInPlay();                            // hle_game.cpp: a stage the player plays (area*), not a menu or cutscene
 bool codecOpen();                             // hle_game.cpp: the codec is on screen (in play)
 bool gameInTitle();                           // hle_game.cpp: the title stage (the title screen and its menus)
+int gamePlaySeconds();                        // hle_game.cpp: the game's own play time, -1 while no run is on
 bool firstPersonAim();                        // hle_game.cpp: in play, the view is Snake's own (not the crawl view)
 // hle_game.cpp: turn the first-person view by this much at the game's next pad update (view units, 4096
 // a turn; positive yaw turns left, positive pitch looks down): raw mouse look
@@ -326,6 +332,9 @@ void init(bool pads);  // pads: Aurora PAD (after the window exists); false = R2
 void poll();  // once per frame: Aurora pads/keyboard -> SI controller state
 void rumble(int chan, u32 cmd);  // SI motor bits: 0 stop, 1 rumble, 2 hard stop
 void previewRumble();  // the Vibration setting changed: a short rumble at its strength
+// Android: where the rumble goes when both can shake - 0 the controller, 1 the phone or tablet; -1 no choice
+int vibrationDevice();
+void setVibrationDevice(int which);
 void menuFrame();      // every frame the port's menu draws: ends that rumble, lets the mouse leave the window
 // the MGS2 button layout's View: the codec (the game's Start + A), sent for a moment (gfx/menu.cpp)
 void codecPress();

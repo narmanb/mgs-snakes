@@ -1,32 +1,29 @@
 // C++ emitter: one C++ function per guest entry point.
 //
-// Register caching: each function keeps the guest's GPRs and FPRs in locals (rN; fN and pN, a
-// paired single's two lanes) instead of the Ctx (c.r[N], c.f[N], c.ps1[N]). The Ctx is memory: with -fno-strict-aliasing every guest store (and every helper
-// call) made the compiler reload the registers it used, and every result was stored there.
-// The Ctx's copy is brought up to date ("flush": the registers the function writes) wherever
-// code outside the function can read it, and the locals reread ("reload") wherever it can have
-// changed: calls and dispatch (callees, HLE), safepoints (interrupts run handlers and switch
-// threads), idle waits, traps, sc, rfi, lswi/stswi (registers by number), mtmsr (it can take an
-// interrupt) and returns. Between those points nothing reads the Ctx's registers, with one exception:
-// a page fault in the VM region (vm.cpp pageFault, inside any load or store) builds the pager's
-// exception frame below c.r[1] - so r1 is written through to the Ctx at every assignment. The
-// fault saves and restores the whole Ctx around the pager, so the other registers' older values
-// there do no harm. Functions that call a returns-twice function (OSSaveContext: setjmp) keep
-// the Ctx throughout. --no-regcache (CMake R2_REGCACHE=OFF) turns caching off everywhere.
-// The emitters below write "@F@" (flush) and "@R@" (reload) markers; function() expands them.
+// The guest's registers are locals of the C++ function: rN, fN (and pN, a paired single's second
+// lane; wN, the bits an lfs loaded), the condition register's bits as lt0 gt0 eq0 so0 .. so7, ctr
+// and ca. They go to the Ctx and back only around calls and returns, and only the ones flow.cpp
+// found to be needed there. What a node's text reads and writes is taken from the text itself
+// (flow::Program::scanUses), so the two cannot disagree: a register is written as "rN = ", once
+// per statement or chained ("f1 = p1 = ..."), everything else is a read. Names ending in _ are
+// temporaries.
 #include "emit.h"
 
 #include <algorithm>
-#include <bitset>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 #include <fstream>
 
 #include "ppc.h"
 
 using namespace ppc;
+using flow::Addr;
+using flow::FuncInfo;
+using flow::NK;
+using flow::Node;
+using flow::RegSet;
 
 namespace {
 
@@ -39,188 +36,26 @@ std::string fmt(const char* f, ...) {
     return buf;
 }
 
-std::string R(u32 n) { return fmt("c.r[%u]", n); }
-std::string F(u32 n) { return fmt("c.f[%u]", n); }
-std::string P(u32 n) { return fmt("c.ps1[%u]", n); }
+std::string R(u32 n) { return fmt("r%u", n); }
+std::string F(u32 n) { return fmt("f%u", n); }
+std::string P(u32 n) { return fmt("p%u", n); }
+std::string W(u32 n) { return fmt("w%u", n); }
 std::string hex(u32 v) { return fmt("0x%08Xu", v); }
-
-// rA|0 + d
-std::string eaD(u32 w) {
-    const s32 d = simm(w);
-    if (rA(w) == 0) return hex(u32(d));
-    if (d == 0) return R(rA(w));
-    return fmt("(c.r[%u] + %s)", rA(w), hex(u32(d)).c_str());
-}
-// rA|0 + rB
-std::string eaX(u32 w) {
-    if (rA(w) == 0) return R(rB(w));
-    return fmt("(c.r[%u] + c.r[%u])", rA(w), rB(w));
-}
-
-// psq_l / psq_st: the register's lanes passed as values (psqLoadV / psqStoreV), so that they
-// can be locals (register caching); upd: the update form's base register write
-std::string psq(bool st, u32 d, const std::string& ea, u32 W, u32 I, const std::string& upd) {
-    const char* w = W ? "true" : "false";
-    if (st)
-        return fmt("{ u32 ea = %s; psqStoreV(c, %u, ea, %s, c.gqr[%u], c.f[%u], c.ps1[%u]);%s }", ea.c_str(), d, w, I, d, d,
-                   upd.c_str());
-    return fmt("{ u32 ea = %s; double q0_, q1_; psqLoadV(c, %u, ea, %s, c.gqr[%u], q0_, q1_); c.f[%u] = q0_; c.ps1[%u] = q1_;%s }",
-               ea.c_str(), d, w, I, d, d, upd.c_str());
-}
-
-}  // namespace
-
-std::string Emitter::fn(u32 a) const { return fmt("f_%08X", a); }
-
-// A call: the cached registers flushed before it and reloaded after it (see the top).
-std::string Emitter::callTo(u32 t, u32 pc, bool needJb) const {
-    (void)pc;
-    if (!an_.funcs.count(t)) return fmt("@F@ dispatch(c, %s); @R@", hex(t).c_str());
-    if (cfg_.saveCtx.count(t) && needJb) return fmt("@F@ RT_SAVECTX_CALL(c, %s, jb); @R@", fn(t).c_str());
-    return "@F@ " + fn(t) + "(c); @R@";
-}
-
-// A function that put one of its own code addresses in LR (Function::lrTargets) and branched
-// away gets back there through the callee's blr; a return goes to that label when LR holds it.
-std::string Emitter::ret(const Function& f, bool flush) const {
-    std::string s;
-    for (u32 t : f.lrTargets)
-        if (std::binary_search(f.insns.begin(), f.insns.end(), t)) s += fmt(" case %s: goto L_%08X;", hex(t).c_str(), t);
-    const std::string r = flush ? "@F@ return;" : "return;";
-    return s.empty() ? r : "switch (c.lr) {" + s + " } " + r;
-}
-
-namespace {
-// The registers cached in locals: GPRs (rN), FPRs (fN) and the paired singles' second lanes (pN)
-struct RegClass {
-    const char* ctx;  // the Ctx's array, as the emitters write it ("c.r[")
-    char local;       // the locals' prefix
-    const char* type;
-};
-constexpr RegClass kRegClasses[] = {{"c.r[", 'r', "u32"}, {"c.f[", 'f', "double"}, {"c.ps1[", 'p', "double"}};
-constexpr int kClasses = int(sizeof kRegClasses / sizeof kRegClasses[0]);
-int regClass(char local) {
-    for (int k = 0; k < kClasses; k++)
-        if (kRegClasses[k].local == local) return k;
-    return -1;
-}
-}  // namespace
-
-// Expands a function body's @F@ / @R@ markers with its registers in locals (see the top):
-// c.r[N] becomes rN (c.f[N] fN, c.ps1[N] pN), declared in decl and loaded from the Ctx at the
-// function's entry.
-std::string Emitter::cacheRegisters(const std::string& body, std::string& decl) {
-    std::bitset<32> used[kClasses], written[kClasses];
-    // c.r[N] -> rN, c.f[N] -> fN, c.ps1[N] -> pN
-    std::string b;
-    b.reserve(body.size());
-    for (size_t i = 0; i < body.size();) {
-        bool done = false;
-        if (body[i] == 'c' && i + 2 < body.size() && body[i + 1] == '.')
-            for (int k = 0; k < kClasses && !done; k++) {
-                const size_t len = strlen(kRegClasses[k].ctx);
-                if (body.compare(i, len, kRegClasses[k].ctx) != 0) continue;
-                size_t j = i + len;
-                u32 n = 0;
-                while (j < body.size() && isdigit((unsigned char)(body[j]))) n = n * 10 + u32(body[j++] - '0');
-                if (j > i + len && j < body.size() && body[j] == ']' && n < 32) {
-                    b += fmt("%c%u", kRegClasses[k].local, n);
-                    used[k].set(n);
-                    i = j + 1;
-                    done = true;
-                }
-            }
-        if (!done) b += body[i++];
-    }
-    // assignments ("rN = ", never "rN == "): the registers to flush; r1's written through
-    std::string w;
-    w.reserve(b.size() + b.size() / 16);
-    for (size_t i = 0; i < b.size();) {
-        const int k = regClass(b[i]);
-        const bool start = k >= 0 && (i == 0 || !(isalnum((unsigned char)(b[i - 1])) || b[i - 1] == '_' || b[i - 1] == '.'));
-        if (start && i + 1 < b.size() && isdigit((unsigned char)(b[i + 1]))) {
-            size_t j = i + 1;
-            u32 n = 0;
-            while (j < b.size() && isdigit((unsigned char)(b[j]))) n = n * 10 + u32(b[j++] - '0');
-            if (n < 32 && b.compare(j, 3, " = ") == 0 && (j + 3 >= b.size() || b[j + 3] != '=')) {
-                written[k].set(n);
-                if (k == 0 && n == 1) {
-                    const size_t semi = b.find(';', j);
-                    if (semi != std::string::npos) {
-                        w.append(b, i, semi + 1 - i);
-                        w += " c.r[1] = r1;";
-                        i = semi + 1;
-                        continue;
-                    }
-                }
-            }
-            w.append(b, i, j - i);
-            i = j;
-            continue;
-        }
-        w += b[i++];
-    }
-    std::string flush, reload;
-    decl.clear();
-    for (int k = 0; k < kClasses; k++) {
-        const RegClass& rc = kRegClasses[k];
-        std::string d;
-        for (u32 n = 0; n < 32; n++) {
-            if (written[k][n] && !(k == 0 && n == 1)) flush += fmt("%s%u] = %c%u; ", rc.ctx, n, rc.local, n);
-            if (used[k][n]) {
-                reload += fmt("%c%u = %s%u]; ", rc.local, n, rc.ctx, n);
-                d += fmt("%s%c%u = %s%u]", d.empty() ? "" : ", ", rc.local, n, rc.ctx, n);
-            }
-        }
-        if (!d.empty()) decl += fmt("    %s %s;\n", rc.type, d.c_str());
-    }
-    // markers
-    std::string o;
-    o.reserve(w.size() + w.size() / 4);
-    for (size_t i = 0; i < w.size();) {
-        if (w[i] == '@' && (w.compare(i, 3, "@F@") == 0 || w.compare(i, 3, "@R@") == 0)) {
-            o += w[i + 1] == 'F' ? flush : reload;
-            i += 3;
-            if (i < w.size() && w[i] == ' ') i++;
-            continue;
-        }
-        o += w[i++];
-    }
-    return o;
-}
-
-namespace {
-// The markers left out: the Ctx throughout (--no-regcache, or a function with a jump buffer)
-std::string stripMarkers(const std::string& body) {
-    std::string o;
-    o.reserve(body.size());
-    for (size_t i = 0; i < body.size();) {
-        if (body[i] == '@' && (body.compare(i, 3, "@F@") == 0 || body.compare(i, 3, "@R@") == 0)) {
-            i += 3;
-            if (i < body.size() && body[i] == ' ') i++;
-            continue;
-        }
-        o += body[i++];
-    }
-    return o;
-}
-}  // namespace
+const char* const kCrNames[4] = {"lt", "gt", "eq", "so"};
+std::string CB(u32 bit) { return fmt("%s%u", kCrNames[bit & 3], bit >> 2); }
 
 // Branch condition for BO/BI (CTR decrement emitted separately).
-static std::string cond(u32 bo, u32 bi) {
+std::string condText(u32 bo, u32 bi) {
     std::string ctr, crs;
-    if (!(bo & 4)) ctr = (bo & 2) ? "c.ctr == 0" : "c.ctr != 0";
-    if (!(bo & 0x10)) {
-        const u32 m = 1u << (3 - (bi & 3));
-        crs = fmt((bo & 8) ? "(c.cr[%u] & %u)" : "!(c.cr[%u] & %u)", bi >> 2, m);
-    }
+    if (!(bo & 4)) ctr = (bo & 2) ? "ctr == 0" : "ctr != 0";
+    if (!(bo & 0x10)) crs = (bo & 8) ? CB(bi) : "!" + CB(bi);
     if (ctr.empty() && crs.empty()) return "true";
     if (ctr.empty()) return crs;
     if (crs.empty()) return ctr;
     return "(" + ctr + ") && " + crs;
 }
 
-static std::string trapCond(u32 to, const std::string& a, const std::string& b) {
+std::string trapCond(u32 to, const std::string& a, const std::string& b) {
     std::vector<std::string> t;
     if (to & 16) t.push_back(fmt("s32(%s) < s32(%s)", a.c_str(), b.c_str()));
     if (to & 8) t.push_back(fmt("s32(%s) > s32(%s)", a.c_str(), b.c_str()));
@@ -233,585 +68,752 @@ static std::string trapCond(u32 to, const std::string& a, const std::string& b) 
     return s;
 }
 
-bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJb) const {
-    const u32 D = rD(w), A = rA(w), B = rB(w), C = rC(w);
-    auto line = [&](const std::string& s) { o += "    " + s + "\n"; };
-    auto recIf = [&](const std::string& reg) {
-        if (rc(w)) line("c.rec(" + reg + ");");
-    };
-    auto fpRec = [&]() {
-        if (rc(w)) line("c.setcr1();");
-    };
-    auto branchTo = [&](u32 t, const std::string& c) {
-        // intra-function goto or tail call into another entry
-        const bool intra = f.labels.count(t) && std::binary_search(f.insns.begin(), f.insns.end(), t);
-        std::string body;
-        if (intra && t <= pc && cfg_.idleLoops.count(t)) body = fmt("@F@ idleWait(c, %s); @R@ goto L_%08X;", hex(t).c_str(), t);
-        else if (intra)  // (a back-edge polls for interrupts: poll() with the registers synced around it)
-            body = (t <= pc ? fmt("if (g_irqPending) [[unlikely]] { @F@ safepoint(c, %s); @R@ } ", hex(t).c_str()) : std::string()) +
-                   fmt("goto L_%08X;", t);
-        else body = callTo(t, pc, false) + " " + ret(f, false);
-        if (c == "true") line(body);
-        else line("if (" + c + ") { " + body + " }");
-    };
+// a compare's result in CR field f
+std::string cmpText(u32 f, const char* type, const std::string& a, const std::string& b) {
+    return fmt("{ const %s a_ = %s, b_ = %s; lt%u = a_ < b_; gt%u = a_ > b_; eq%u = a_ == b_; so%u = c.so != 0; }", type, a.c_str(),
+               b.c_str(), f, f, f, f);
+}
+std::string fcmpText(u32 f, const std::string& a, const std::string& b) {
+    return fmt("{ const double a_ = %s, b_ = %s; lt%u = a_ < b_; gt%u = a_ > b_; eq%u = a_ == b_; so%u = __builtin_isunordered(a_, b_); }",
+               a.c_str(), b.c_str(), f, f, f, f);
+}
+std::string recText(const std::string& r) { return " " + cmpText(0, "s32", "s32(" + r + ")", "0"); }
+const char* const kCr1 = " lt1 = c.fpscr >> 31; gt1 = (c.fpscr >> 30) & 1; eq1 = (c.fpscr >> 29) & 1; so1 = (c.fpscr >> 28) & 1;";
 
-    switch (op(w)) {
-    case 3:  // twi
-        line(fmt("if (%s) { @F@ trap(c, %s); @R@ }", trapCond(D, R(A), hex(u32(simm(w)))).c_str(), hex(pc).c_str()));
-        return true;
-    case 4:
-        return ps(f, pc, w, o);
-    case 7:
-        line(fmt("%s = u32(s32(%s) * %d);", R(D).c_str(), R(A).c_str(), simm(w)));
-        return true;
-    case 8:
-        line(fmt("{ u64 t = u64(~%s) + %s + 1; %s = u32(t); c.ca = u32(t >> 32); }", R(A).c_str(),
-                 hex(u32(simm(w))).c_str(), R(D).c_str()));
-        return true;
-    case 10:
-        line(fmt("c.cmpu(%u, %s, %s);", crfD(w), R(A).c_str(), hex(uimm(w)).c_str()));
-        return true;
-    case 11:
-        line(fmt("c.cmps(%u, s32(%s), %d);", crfD(w), R(A).c_str(), simm(w)));
-        return true;
-    case 12:
-    case 13:
-        line(fmt("%s = addCarry(c, %s, %s);", R(D).c_str(), R(A).c_str(), hex(u32(simm(w))).c_str()));
-        if (op(w) == 13) line("c.rec(" + R(D) + ");");
-        return true;
-    case 14:
-        if (A == 0) line(fmt("%s = %s;", R(D).c_str(), hex(u32(simm(w))).c_str()));
-        else line(fmt("%s = %s + %s;", R(D).c_str(), R(A).c_str(), hex(u32(simm(w))).c_str()));
-        return true;
-    case 15:
-        if (A == 0) line(fmt("%s = %s;", R(D).c_str(), hex(uimm(w) << 16).c_str()));
-        else line(fmt("%s = %s + %s;", R(D).c_str(), R(A).c_str(), hex(uimm(w) << 16).c_str()));
-        return true;
-    case 16: {
-        const u32 t = bcTarget(w, pc);
-        const u32 bo = BO(w), bi = BI(w);
-        if (!(bo & 4)) line("c.ctr--;");
-        const std::string cnd = cond(bo, bi);
-        if (LK(w)) {
-            line(fmt("c.lr = %s;", hex(pc + 4).c_str()));
-            if (t == pc + 4) return true;  // bcl $+4: reads the PC
-            if (cnd == "true") line(callTo(t, pc, true));
-            else line("if (" + cnd + ") { " + callTo(t, pc, false) + " }");
-            if (cfg_.saveCtx.count(t)) usesJb = true;
-            return true;
+// The text of one instruction
+struct Text {
+    const FuncInfo& fi;
+    const Node& n;
+    const u32 w, D, A, B, C;
+    std::string out;
+
+    Text(const FuncInfo& f, const Node& nd)
+        : fi(f), n(nd), w(nd.w), D(rD(nd.w)), A(rA(nd.w)), B(rB(nd.w)), C(rC(nd.w)) {}
+
+    // --- memory ---
+    char cls() const {
+        switch (n.cls) {
+        case Addr::Direct: return 'D';
+        case Addr::Vm: return 'V';
+        default: return n.pc >= 0x80000000u ? 'C' : 'A';
         }
-        branchTo(t, cnd);
-        return true;
     }
-    case 17:
-        line(fmt("@F@ sc(c, %s); @R@", hex(pc).c_str()));
-        return true;
-    case 18: {
-        const u32 t = bTarget(w, pc);
-        if (LK(w)) {
-            line(fmt("c.lr = %s;", hex(pc + 4).c_str()));
-            line(callTo(t, pc, true));
-            if (cfg_.saveCtx.count(t)) usesJb = true;
-            return true;
+    bool io() const { return n.cls == Addr::Io || n.cls == Addr::Pipe; }
+    std::string ld(int bits, const std::string& ea) const {
+        if (io()) return fmt("ioRead(%s, %d)", hex(n.caddr).c_str(), bits / 8);
+        return fmt("ld%c%d(m, %s)", cls(), bits, ea.c_str());
+    }
+    std::string st(int bits, const std::string& ea, const std::string& v) const {
+        if (n.cls == Addr::Pipe) return fmt("gp%d(%s);", bits, v.c_str());
+        if (n.cls == Addr::Io) {
+            if (bits == 64)
+                return fmt("{ const u64 q_ = %s; ioWrite(%s, u32(q_ >> 32), 4); ioWrite(%s, u32(q_), 4); }", v.c_str(), hex(n.caddr).c_str(),
+                           hex(n.caddr + 4).c_str());
+            return fmt("ioWrite(%s, %s, %d);", hex(n.caddr).c_str(), v.c_str(), bits / 8);
         }
-        branchTo(t, "true");
-        return true;
+        return fmt("st%c%d(m, %s, %s);", cls(), bits, ea.c_str(), v.c_str());
     }
-    case 19:
+    static s32 disp(u32 w) {
+        if (op(w) >= 56) {
+            s32 d = s32(w & 0xFFF);
+            return d & 0x800 ? d - 0x1000 : d;
+        }
+        return simm(w);
+    }
+    // the address: of a displacement form, of an indexed one
+    std::string eaD() const {
+        if (n.caddr) return fmt("0x%08Xull", n.caddr);
+        if (A == 0) return fmt("0x%08Xull", u32(disp(w)));
+        return fmt("EA(%s, %d)", R(A).c_str(), disp(w));
+    }
+    std::string eaX() const {
+        if (n.caddr) return fmt("0x%08Xull", n.caddr);
+        if (A == 0) return "u64(" + R(B) + ")";
+        return fmt("EX(%s, %s)", R(A).c_str(), R(B).c_str());
+    }
+    // an update form: the access at ea_, then the base register
+    void update(bool indexed, const std::string& body) {
+        out = fmt("{ const u32 ea_ = %s + %s; %s %s = ea_; }", R(A).c_str(), indexed ? R(B).c_str() : hex(u32(disp(w))).c_str(), body.c_str(),
+                  R(A).c_str());
+    }
+    void load(int bits, bool sext, bool idx, bool upd) {
+        const std::string ea = upd ? "ea_" : idx ? eaX() : eaD();
+        std::string v = ld(bits, ea);
+        if (sext) v = "u32(s32(s16(" + v + ")))";
+        const std::string s = R(D) + " = " + v + ";";
+        if (upd) update(idx, s);
+        else out = s;
+    }
+    void store(int bits, bool idx, bool upd) {
+        const std::string s = st(bits, upd ? "ea_" : idx ? eaX() : eaD(), R(D));
+        if (upd) update(idx, s);
+        else out = s;
+    }
+    // lfs: its bits kept as loaded (wN), for an stfs of the same register; lfd
+    void loadF(int bits, bool idx, bool upd) {
+        const std::string ea = upd ? "ea_" : idx ? eaX() : eaD();
+        std::string s;
+        if (bits == 32)
+            s = fmt("{ const u32 t_ = %s; %s = t_; %s = %s = s2dq(t_); }", ld(32, ea).c_str(), W(D).c_str(), F(D).c_str(), P(D).c_str());
+        else if (io())
+            s = fmt("%s = bdbl((u64(ioRead(%s, 4)) << 32) | ioRead(%s, 4));", F(D).c_str(), hex(n.caddr).c_str(), hex(n.caddr + 4).c_str());
+        else s = fmt("%s = bdbl(%s);", F(D).c_str(), ld(64, ea).c_str());
+        if (upd) update(idx, s);
+        else out = s;
+    }
+    void storeF(int bits, bool idx, bool upd) {
+        const std::string ea = upd ? "ea_" : idx ? eaX() : eaD();
+        std::string v;
+        if (bits == 64) v = fmt("dbits(%s)", F(D).c_str());
+        else if (n.rawD) v = W(D);
+        else if (n.sD) v = fmt("fbits(float(%s))", F(D).c_str());
+        else v = fmt("d2s(%s)", F(D).c_str());
+        const std::string s = st(bits, ea, v);
+        if (upd) update(idx, s);
+        else out = s;
+    }
+    void psq(bool store, bool idx, bool upd, bool one, u32 gqr) {
+        const std::string ea = upd ? "ea_" : idx ? eaX() : eaD();
+        const char k = io() ? 'C' : cls();
+        const std::string q = gqr ? fmt(", c.gqr[%u]", gqr) : "", z = gqr ? "q" : "";
+        std::string s;
+        if (store)
+            s = fmt("psqS%s%c(m, %s, %s%s, float(%s), %s);", z.c_str(), k, ea.c_str(), one ? "true" : "false", q.c_str(), F(D).c_str(),
+                    one ? "0.0f" : ("float(" + P(D) + ")").c_str());
+        else
+            s = fmt("{ double x_, y_; psqL%s%c(m, %s, %s%s, x_, y_); %s = x_; %s = y_; }", z.c_str(), k, ea.c_str(), one ? "true" : "false",
+                    q.c_str(), F(D).c_str(), P(D).c_str());
+        if (upd) update(idx, s);
+        else out = s;
+    }
+
+    // --- integer ---
+    void set(u32 d, const std::string& e, bool rec) {
+        out = R(d) + " = " + e + ";";
+        if (rec) out += recText(R(d));
+    }
+    // a + b (+ cin) with the carry out
+    void carry(u32 d, const std::string& a, const std::string& b, const std::string& cin, bool rec) {
+        if (cin.empty())
+            out = fmt("{ const u32 x_ = %s, y_ = %s; %s = x_ + y_; ca = u32(x_ + y_) < x_; }", a.c_str(), b.c_str(), R(d).c_str());
+        else
+            out = fmt("{ const u64 t_ = u64(u32(%s)) + u32(%s) + %s; %s = u32(t_); ca = (t_ >> 32) != 0; }", a.c_str(), b.c_str(), cin.c_str(),
+                      R(d).c_str());
+        if (rec) out += recText(R(d));
+    }
+
+    bool op31() {
+        const std::string ra = R(A), rb = R(B), rs = R(D);
+        const bool Rc = rc(w);
+        if (oe(w) && (xo9(w) == 266 || xo9(w) == 40 || xo9(w) == 104 || xo9(w) == 235 || xo9(w) == 491 || xo9(w) == 459))
+            return overflow();
+        switch (xo9(w)) {
+        case 266: set(D, ra + " + " + rb, Rc); return true;
+        case 10: carry(D, ra, rb, "", Rc); return true;
+        case 138: carry(D, ra, rb, "u32(ca)", Rc); return true;
+        case 234: carry(D, ra, "0xFFFFFFFFu", "u32(ca)", Rc); return true;
+        case 202: carry(D, ra, "0", "u32(ca)", Rc); return true;
+        case 40: set(D, rb + " - " + ra, Rc); return true;
+        case 8: carry(D, "~" + ra, rb, "1", Rc); return true;
+        case 136: carry(D, "~" + ra, rb, "u32(ca)", Rc); return true;
+        case 232: carry(D, "~" + ra, "0xFFFFFFFFu", "u32(ca)", Rc); return true;
+        case 200: carry(D, "~" + ra, "0", "u32(ca)", Rc); return true;
+        case 104: set(D, "0u - " + ra, Rc); return true;
+        case 235: set(D, fmt("u32(s32(%s) * s32(%s))", ra.c_str(), rb.c_str()), Rc); return true;
+        case 75: set(D, fmt("u32((s64(s32(%s)) * s32(%s)) >> 32)", ra.c_str(), rb.c_str()), Rc); return true;
+        case 11: set(D, fmt("u32((u64(%s) * %s) >> 32)", ra.c_str(), rb.c_str()), Rc); return true;
+        case 491: set(D, fmt("divw(s32(%s), s32(%s))", ra.c_str(), rb.c_str()), Rc); return true;
+        case 459: set(D, fmt("divwu(%s, %s)", ra.c_str(), rb.c_str()), Rc); return true;
+        }
         switch (xo10(w)) {
-        case 0:  // mcrf
-            line(fmt("c.cr[%u] = c.cr[%u];", crfD(w), crfS(w)));
+        case 0: out = cmpText(crfD(w), "s32", "s32(" + ra + ")", "s32(" + rb + ")"); return true;
+        case 32: out = cmpText(crfD(w), "u32", ra, rb); return true;
+        case 4:
+            if (D == 31) out = fmt("trap(c, %s);", hex(n.pc).c_str());
+            else out = fmt("if (%s) trap(c, %s);", trapCond(D, ra, rb).c_str(), hex(n.pc).c_str());
             return true;
-        case 16: {  // bclr
-            const u32 bo = BO(w), bi = BI(w);
-            if (!(bo & 4)) line("c.ctr--;");
-            const std::string cnd = cond(bo, bi);
-            if (LK(w)) {
-                line(fmt("{ u32 t = c.lr; c.lr = %s; if (%s) { @F@ dispatch(c, t); @R@ } }", hex(pc + 4).c_str(), cnd.c_str()));
-                return true;
+        case 19: {  // mfcr: the caller's volatile fields are nobody's business, its saved ones are in the Ctx
+            std::string e;
+            for (u32 i = 0; i < 8; i++) {
+                const bool entry = n.crEntry >> i & 1;
+                const bool saved = i >= 2 && i <= 4;
+                if (!saved && (entry || !(fi.written.c >> (4 * i) & 15))) continue;
+                if (!e.empty()) e += " | ";
+                if (entry) e += fmt("(u32(c.cr[%u] & 15) << %u)", i, 28 - 4 * i);
+                else e += fmt("(u32(crPack(lt%u, gt%u, eq%u, so%u)) << %u)", i, i, i, i, 28 - 4 * i);
             }
-            if (cnd == "true") line(ret(f));
-            else line("if (" + cnd + ") { " + ret(f) + " }");
+            out = R(D) + " = " + (e.empty() ? "0" : e) + ";";
             return true;
         }
-        case 528: {  // bcctr
-            const u32 bo = BO(w), bi = BI(w);
-            const std::string cnd = cond(bo | 4, bi);
-            if (LK(w)) {
-                line(fmt("c.lr = %s;", hex(pc + 4).c_str()));
-                if (cnd == "true") line("@F@ dispatch(c, c.ctr); @R@");
-                else line("if (" + cnd + ") { @F@ dispatch(c, c.ctr); @R@ }");
-                return true;
-            }
-            auto it = f.tables.find(pc);
-            if (it != f.tables.end() && cnd == "true") {
-                std::string s = "switch (c.ctr) {";
-                std::set<u32> done;
-                for (u32 t : it->second.targets) {
-                    if (!done.insert(t).second) continue;
-                    s += fmt(" case %s: goto L_%08X;", hex(t).c_str(), t);
-                }
-                s += " default: @F@ dispatch(c, c.ctr); @R@ " + ret(f, false) + " }";
-                line(s);
-                return true;
-            }
-            if (cnd == "true") line("@F@ dispatch(c, c.ctr); @R@ " + ret(f, false));
-            else line("if (" + cnd + ") { @F@ dispatch(c, c.ctr); @R@ " + ret(f, false) + " }");
+        case 144: {
+            const u32 mask = (w >> 12) & 0xFF;
+            out = fmt("{ const u32 t_ = %s;", rs.c_str());
+            for (u32 i = 0; i < 8; i++)
+                if (mask & (0x80u >> i))
+                    for (u32 k = 0; k < 4; k++) out += fmt(" %s = (t_ >> %u) & 1;", CB(4 * i + k).c_str(), 31 - 4 * i - k);
+            out += " }";
             return true;
         }
-        case 50:
-            line(fmt("@F@ rfi(c, %s);", hex(pc).c_str()));
+        case 512: {
+            const u32 f = crfD(w);
+            out = fmt("lt%u = c.so != 0; gt%u = c.ov != 0; eq%u = ca; so%u = false; c.so = c.ov = 0; ca = false;", f, f, f, f);
             return true;
-        case 150:  // isync
+        }
+        case 20: out = fmt("c.resvAddr = u32(%s); %s = %s;", eaX().c_str(), R(D).c_str(), ld(32, eaX()).c_str()); return true;
+        case 150: out = st(32, eaX(), rs) + " lt0 = false; gt0 = false; eq0 = true; so0 = c.so != 0;"; return true;
+        case 23: load(32, false, true, false); return true;
+        case 55: load(32, false, true, true); return true;
+        case 87: load(8, false, true, false); return true;
+        case 119: load(8, false, true, true); return true;
+        case 279: load(16, false, true, false); return true;
+        case 311: load(16, false, true, true); return true;
+        case 343: load(16, true, true, false); return true;
+        case 375: load(16, true, true, true); return true;
+        case 534: out = fmt("%s = __builtin_bswap32(%s);", R(D).c_str(), ld(32, eaX()).c_str()); return true;
+        case 790: out = fmt("%s = __builtin_bswap16(u16(%s));", R(D).c_str(), ld(16, eaX()).c_str()); return true;
+        case 151: store(32, true, false); return true;
+        case 183: store(32, true, true); return true;
+        case 215: store(8, true, false); return true;
+        case 247: store(8, true, true); return true;
+        case 407: store(16, true, false); return true;
+        case 439: store(16, true, true); return true;
+        case 662: out = st(32, eaX(), "__builtin_bswap32(" + rs + ")"); return true;
+        case 918: out = st(16, eaX(), "__builtin_bswap16(u16(" + rs + "))"); return true;
+        case 535: loadF(32, true, false); return true;
+        case 567: loadF(32, true, true); return true;
+        case 599: loadF(64, true, false); return true;
+        case 631: loadF(64, true, true); return true;
+        case 663: storeF(32, true, false); return true;
+        case 695: storeF(32, true, true); return true;
+        case 727: storeF(64, true, false); return true;
+        case 759: storeF(64, true, true); return true;
+        case 983: out = st(32, eaX(), fmt("u32(dbits(%s))", F(D).c_str())); return true;
+        case 28: set(A, rs + " & " + rb, Rc); return true;
+        case 60: set(A, rs + " & ~" + rb, Rc); return true;
+        case 444: set(A, D == B ? rs : rs + " | " + rb, Rc); return true;
+        case 412: set(A, rs + " | ~" + rb, Rc); return true;
+        case 316: set(A, rs + " ^ " + rb, Rc); return true;
+        case 476: set(A, "~(" + rs + " & " + rb + ")", Rc); return true;
+        case 124: set(A, "~(" + rs + " | " + rb + ")", Rc); return true;
+        case 284: set(A, "~(" + rs + " ^ " + rb + ")", Rc); return true;
+        case 24: set(A, "slw(" + rs + ", " + rb + ")", Rc); return true;
+        case 536: set(A, "srw(" + rs + ", " + rb + ")", Rc); return true;
+        case 792:
+            out = fmt("{ const u32 s_ = %s, n_ = %s & 63; ca = srawCa(s_, n_); %s = srawV(s_, n_); }", rs.c_str(), rb.c_str(), ra.c_str());
+            if (Rc) out += recText(ra);
             return true;
-        case 33: line(fmt("c.setcrbit(%u, !(c.crbit(%u) | c.crbit(%u)));", D, A, B)); return true;
-        case 129: line(fmt("c.setcrbit(%u, c.crbit(%u) & !c.crbit(%u));", D, A, B)); return true;
-        case 193: line(fmt("c.setcrbit(%u, c.crbit(%u) ^ c.crbit(%u));", D, A, B)); return true;
-        case 225: line(fmt("c.setcrbit(%u, !(c.crbit(%u) & c.crbit(%u)));", D, A, B)); return true;
-        case 257: line(fmt("c.setcrbit(%u, c.crbit(%u) & c.crbit(%u));", D, A, B)); return true;
-        case 289: line(fmt("c.setcrbit(%u, c.crbit(%u) == c.crbit(%u));", D, A, B)); return true;
-        case 417: line(fmt("c.setcrbit(%u, c.crbit(%u) | !c.crbit(%u));", D, A, B)); return true;
-        case 449: line(fmt("c.setcrbit(%u, c.crbit(%u) | c.crbit(%u));", D, A, B)); return true;
+        case 824:
+            out = fmt("{ const u32 s_ = %s; ca = (s_ >> 31) && (s_ & 0x%Xu); %s = u32(s32(s_) >> %u); }", rs.c_str(), B ? (1u << B) - 1 : 0,
+                      ra.c_str(), B);
+            if (Rc) out += recText(ra);
+            return true;
+        case 26: set(A, "cntlzw(" + rs + ")", Rc); return true;
+        case 954: set(A, "u32(s32(s8(" + rs + ")))", Rc); return true;
+        case 922: set(A, "u32(s32(s16(" + rs + ")))", Rc); return true;
+        case 83: out = R(D) + " = c.msr;"; return true;
+        case 146: out = fmt("c.r[1] = r1; mtmsr(c, %s, %s);", rs.c_str(), hex(n.pc).c_str()); return true;  // (may take an interrupt)
+        case 210: out = fmt("mtsr(c, %u, %s);", A & 15, rs.c_str()); return true;
+        case 242: out = fmt("mtsr(c, %s >> 28, %s);", rb.c_str(), rs.c_str()); return true;
+        case 595: out = fmt("%s = mfsr(c, %u);", R(D).c_str(), A & 15); return true;
+        case 659: out = fmt("%s = mfsr(c, %s >> 28);", R(D).c_str(), rb.c_str()); return true;
+        case 339: {
+            const u32 s = spr(w);
+            if (s == 8) out = R(D) + " = c.lr;";
+            else if (s == 9) out = R(D) + " = ctr;";
+            else if (s == 1) out = R(D) + " = (c.so << 31) | (c.ov << 30) | (u32(ca) << 29) | c.xerBytes;";
+            else if (s >= 912 && s <= 919) out = fmt("%s = c.gqr[%u];", R(D).c_str(), s - 912);
+            else out = fmt("%s = mfspr(c, %u);", R(D).c_str(), s);
+            return true;
+        }
+        case 467: {
+            const u32 s = spr(w);
+            if (s == 8) out = "c.lr = " + rs + ";";
+            else if (s == 9) out = "ctr = " + rs + ";";
+            else if (s == 1)
+                out = fmt("{ const u32 t_ = %s; c.so = t_ >> 31; c.ov = (t_ >> 30) & 1; ca = (t_ >> 29) & 1; c.xerBytes = t_ & 0x7F; }", rs.c_str());
+            else if (s == 912) out = fmt("setGqr0(c, %s);", rs.c_str());
+            else if (s > 912 && s <= 919) out = fmt("c.gqr[%u] = %s;", s - 912, rs.c_str());
+            else out = fmt("mtspr(c, %u, %s);", s, rs.c_str());
+            return true;
+        }
+        case 371: out = fmt("%s = mftb(c, %u);", R(D).c_str(), spr(w)); return true;
+        case 54: case 86: case 278: case 246: case 566: case 598: case 854: case 470: case 310: case 438:
+            return true;  // dcbst dcbf dcbt dcbtst tlbsync sync eieio dcbi
+        case 982: out = fmt("icbi(c, u32(%s));", eaX().c_str()); return true;  // (code_patch.cpp: mods that install code)
+        case 306: out = fmt("tlbie(c, %s);", rb.c_str()); return true;
+        case 1014: out = fmt("zero32%c(m, u32(%s));", n.cls == Addr::Direct ? 'D' : 'A', eaX().c_str()); return true;
         }
         return false;
-    case 20: {
-        const u32 m = rotMask(C, (w >> 1) & 31);
-        line(fmt("%s = (rotl(%s, %u) & %s) | (%s & %s);", R(A).c_str(), R(D).c_str(), B, hex(m).c_str(), R(A).c_str(),
-                 hex(~m).c_str()));
-        recIf(R(A));
-        return true;
     }
-    case 21: {
-        const u32 m = rotMask(C, (w >> 1) & 31);
-        if (B == 0) line(fmt("%s = %s & %s;", R(A).c_str(), R(D).c_str(), hex(m).c_str()));
-        else line(fmt("%s = rotl(%s, %u) & %s;", R(A).c_str(), R(D).c_str(), B, hex(m).c_str()));
-        recIf(R(A));
-        return true;
-    }
-    case 23: {
-        const u32 m = rotMask(C, (w >> 1) & 31);
-        line(fmt("%s = rotl(%s, %s) & %s;", R(A).c_str(), R(D).c_str(), R(B).c_str(), hex(m).c_str()));
-        recIf(R(A));
-        return true;
-    }
-    case 24:
-        if (A == 0 && D == 0 && uimm(w) == 0) return true;  // nop
-        line(fmt("%s = %s | %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w)).c_str()));
-        return true;
-    case 25: line(fmt("%s = %s | %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w) << 16).c_str())); return true;
-    case 26: line(fmt("%s = %s ^ %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w)).c_str())); return true;
-    case 27: line(fmt("%s = %s ^ %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w) << 16).c_str())); return true;
-    case 28:
-        line(fmt("%s = %s & %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w)).c_str()));
-        line("c.rec(" + R(A) + ");");
-        return true;
-    case 29:
-        line(fmt("%s = %s & %s;", R(A).c_str(), R(D).c_str(), hex(uimm(w) << 16).c_str()));
-        line("c.rec(" + R(A) + ");");
-        return true;
-    case 31:
-        return op31(pc, w, o);
-    // --- integer loads/stores (D-form) ---
-    case 32: line(fmt("%s = rd32(%s);", R(D).c_str(), eaD(w).c_str())); return true;
-    case 34: line(fmt("%s = rd8(%s);", R(D).c_str(), eaD(w).c_str())); return true;
-    case 40: line(fmt("%s = rd16(%s);", R(D).c_str(), eaD(w).c_str())); return true;
-    case 42: line(fmt("%s = u32(s32(s16(rd16(%s))));", R(D).c_str(), eaD(w).c_str())); return true;
-    case 33: case 35: case 41: case 43: {
-        const char* ld = op(w) == 33 ? "rd32(ea)" : op(w) == 35 ? "rd8(ea)" : op(w) == 41 ? "rd16(ea)" : "u32(s32(s16(rd16(ea))))";
-        line(fmt("{ u32 ea = %s + %s; %s = %s; %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), R(D).c_str(), ld,
-                 R(A).c_str()));
-        return true;
-    }
-    case 36: line(fmt("wr32(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
-    case 38: line(fmt("wr8(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
-    case 44: line(fmt("wr16(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
-    case 37: case 39: case 45: {
-        const char* st = op(w) == 37 ? "wr32" : op(w) == 39 ? "wr8" : "wr16";
-        line(fmt("{ u32 ea = %s + %s; %s(ea, %s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), st, R(D).c_str(),
-                 R(A).c_str()));
-        return true;
-    }
-    case 46: {  // lmw
-        std::string s = fmt("{ u32 ea = %s;", eaD(w).c_str());
-        for (u32 r = D; r < 32; r++) s += fmt(" c.r[%u] = rd32(ea + %u);", r, (r - D) * 4);
-        line(s + " }");
-        return true;
-    }
-    case 47: {  // stmw
-        std::string s = fmt("{ u32 ea = %s;", eaD(w).c_str());
-        for (u32 r = D; r < 32; r++) s += fmt(" wr32(ea + %u, c.r[%u]);", (r - D) * 4, r);
-        line(s + " }");
-        return true;
-    }
-    // --- FP loads/stores ---
-    case 48: line(fmt("%s = %s = s2d(rd32(%s));", F(D).c_str(), P(D).c_str(), eaD(w).c_str())); return true;
-    case 49:
-        line(fmt("{ u32 ea = %s + %s; %s = %s = s2d(rd32(ea)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), P(D).c_str(), R(A).c_str()));
-        return true;
-    case 50: line(fmt("%s = bdbl(rd64(%s));", F(D).c_str(), eaD(w).c_str())); return true;
-    case 51:
-        line(fmt("{ u32 ea = %s + %s; %s = bdbl(rd64(ea)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), R(A).c_str()));
-        return true;
-    case 52: line(fmt("wr32(%s, d2s(%s));", eaD(w).c_str(), F(D).c_str())); return true;
-    case 53:
-        line(fmt("{ u32 ea = %s + %s; wr32(ea, d2s(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), R(A).c_str()));
-        return true;
-    case 54: line(fmt("wr64(%s, dbits(%s));", eaD(w).c_str(), F(D).c_str())); return true;
-    case 55:
-        line(fmt("{ u32 ea = %s + %s; wr64(ea, dbits(%s)); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(),
-                 F(D).c_str(), R(A).c_str()));
-        return true;
-    case 56: case 57: case 60: case 61: {  // psq_l / psq_lu / psq_st / psq_stu
-        s32 d = s32(w & 0xFFF);
-        if (d & 0x800) d -= 0x1000;
-        const u32 W = (w >> 15) & 1, I = (w >> 12) & 7;
-        const bool upd = op(w) == 57 || op(w) == 61;
-        const bool st = op(w) >= 60;
-        std::string ea = A == 0 && !upd ? hex(u32(d)) : fmt("%s + %s", R(A).c_str(), hex(u32(d)).c_str());
-        line(psq(st, D, ea, W, I, upd ? " " + R(A) + " = ea;" : ""));
-        return true;
-    }
-    case 59:
-        return fp59(w, o);
-    case 63:
-        return fp63(w, o);
-    }
-    return false;
-}
-
-bool Emitter::op31(u32 pc, u32 w, std::string& o) const {
-    const u32 D = rD(w), A = rA(w), B = rB(w);
-    auto line = [&](const std::string& s) { o += "    " + s + "\n"; };
-    auto rec = [&](const std::string& r) {
-        if (rc(w)) line("c.rec(" + r + ");");
-    };
-    const std::string rd = R(D), ra = R(A), rb = R(B);
-    // XO-form arithmetic (OE in bit 10)
-    const u32 x9 = xo9(w);
-    const bool ovf = oe(w);
-    auto arith = [&](const std::string& expr, bool ovAdd, const std::string& oa, const std::string& ob) {
-        if (ovf && ovAdd) {
-            line(fmt("{ u32 a_ = %s, b_ = %s; u32 r_ = %s; addOv(c, a_, b_, r_); %s = r_; }", oa.c_str(), ob.c_str(),
-                     expr.c_str(), rd.c_str()));
-        } else {
-            line(rd + " = " + expr + ";");
+    // the forms that record overflow (the game has none): the sum or product, and OV and SO
+    bool overflow() {
+        const std::string a = R(A), b = R(B), d = R(D);
+        switch (xo9(w)) {
+        case 266: out = fmt("{ const u32 a_ = %s, b_ = %s, t_ = a_ + b_; c.ov = ((a_ ^ t_) & (b_ ^ t_)) >> 31; c.so |= c.ov; %s = t_; }", a.c_str(), b.c_str(), d.c_str()); break;
+        case 40: out = fmt("{ const u32 a_ = ~%s, b_ = %s, t_ = a_ + b_ + 1; c.ov = ((a_ ^ t_) & (b_ ^ t_)) >> 31; c.so |= c.ov; %s = t_; }", a.c_str(), b.c_str(), d.c_str()); break;
+        case 104: out = fmt("{ const u32 a_ = %s; c.ov = a_ == 0x80000000u; c.so |= c.ov; %s = 0u - a_; }", a.c_str(), d.c_str()); break;
+        case 235: out = fmt("{ const s64 t_ = s64(s32(%s)) * s32(%s); c.ov = t_ != s32(t_); c.so |= c.ov; %s = u32(t_); }", a.c_str(), b.c_str(), d.c_str()); break;
+        case 491: out = fmt("{ const u32 a_ = %s, b_ = %s; c.ov = b_ == 0 || (a_ == 0x80000000u && b_ == 0xFFFFFFFFu); c.so |= c.ov; %s = divw(s32(a_), s32(b_)); }", a.c_str(), b.c_str(), d.c_str()); break;
+        case 459: out = fmt("{ const u32 a_ = %s, b_ = %s; c.ov = b_ == 0; c.so |= c.ov; %s = divwu(a_, b_); }", a.c_str(), b.c_str(), d.c_str()); break;
+        default: return false;
         }
-        rec(rd);
+        if (rc(w)) out += recText(d);
+        return true;
+    }
+
+    // --- floating point ---
+    // an operand as the single it is known to hold
+    std::string fl(u32 r) const { return "float(" + F(r) + ")"; }
+    bool done(std::string s) {
+        out = std::move(s);
+        if (rc(w)) out += kCr1;
+        return true;
+    }
+    bool fp59() {
+        // Operands that hold singles: in single precision throughout. Sums, products and quotients
+        // of singles round the same either way; the fused ones round once, as on the console.
+        std::string e;
+        const bool ab = n.sA && n.sB, ac = n.sA && n.sC, abc = ab && n.sC;
+        auto bin = [&](const char* o, bool s, u32 x, u32 y) {
+            return s ? fl(x) + o + fl(y) : "float(" + F(x) + o + F(y) + ")";
+        };
+        auto fma = [&](const char* neg, const char* sub) {
+            return abc ? fmt("%s__builtin_fmaf(%s, %s, %s%s)", neg, fl(A).c_str(), fl(C).c_str(), sub, fl(B).c_str())
+                       : fmt("%sfloat(fma_(%s, %s, %s%s))", neg, F(A).c_str(), F(C).c_str(), sub, F(B).c_str());
+        };
+        switch (xo5(w)) {
+        case 18: e = bin(" / ", ab, A, B); break;
+        case 20: e = bin(" - ", ab, A, B); break;
+        case 21: e = bin(" + ", ab, A, B); break;
+        case 22: e = fmt("float(__builtin_sqrt(%s))", F(B).c_str()); break;
+        case 24: e = n.sB ? "1.0f / " + fl(B) : "float(1.0 / " + F(B) + ")"; break;
+        case 25: e = bin(" * ", ac, A, C); break;
+        case 28: e = fma("", "-"); break;
+        case 29: e = fma("", ""); break;
+        case 30: e = fma("-", "-"); break;
+        case 31: e = fma("-", ""); break;
+        default: return false;
+        }
+        return done(fmt("{ const float t_ = %s; %s = %s = double(t_); }", e.c_str(), F(D).c_str(), P(D).c_str()));
+    }
+    bool fp63() {
+        const std::string d = F(D), a = F(A), b = F(B), cc = F(C);
+        auto is = [&](const std::string& e) { return done(d + " = " + e + ";"); };
+        switch (xo5(w)) {
+        case 18: return is(a + " / " + b);
+        case 20: return is(a + " - " + b);
+        case 21: return is(a + " + " + b);
+        case 22: return is("__builtin_sqrt(" + b + ")");
+        case 23: return is(fmt("fsel(%s, %s, %s)", a.c_str(), cc.c_str(), b.c_str()));
+        case 25: return is(a + " * " + cc);
+        case 26: return is("1.0 / __builtin_sqrt(" + b + ")");
+        case 28: return is(fmt("fma_(%s, %s, -%s)", a.c_str(), cc.c_str(), b.c_str()));
+        case 29: return is(fmt("fma_(%s, %s, %s)", a.c_str(), cc.c_str(), b.c_str()));
+        case 30: return is(fmt("-fma_(%s, %s, -%s)", a.c_str(), cc.c_str(), b.c_str()));
+        case 31: return is(fmt("-fma_(%s, %s, %s)", a.c_str(), cc.c_str(), b.c_str()));
+        }
+        switch (xo10(w)) {
+        // (the compare's copy in FPSCR is left out: nothing in the game reads FPCC)
+        case 0: case 32: out = fcmpText(crfD(w), a, b); return true;
+        case 12: return done(fmt("{ const float t_ = float(%s); %s = %s = double(t_); }", b.c_str(), d.c_str(), P(D).c_str()));
+        case 14: return is(fmt("ctiwBits(fctiw(c, %s, false))", b.c_str()));
+        case 15: return is(fmt("ctiwz(%s)", b.c_str()));
+        case 38: return done(fmt("c.fpscr |= 0x%08Xu;", 0x80000000u >> D));
+        case 70: return done(fmt("c.fpscr &= ~0x%08Xu;", 0x80000000u >> D));
+        case 134: {
+            const u32 sh = 28 - 4 * crfD(w);
+            return done(fmt("c.fpscr = (c.fpscr & ~0x%08Xu) | 0x%08Xu;", 0xFu << sh, ((w >> 12) & 0xF) << sh));
+        }
+        case 711: {
+            const u32 fm = (w >> 17) & 0xFF;
+            u32 m = 0;
+            for (int i = 0; i < 8; i++)
+                if (fm & (0x80u >> i)) m |= 0xF0000000u >> (4 * i);
+            return done(fmt("c.fpscr = (c.fpscr & ~0x%08Xu) | (u32(dbits(%s)) & 0x%08Xu);", m, b.c_str(), m));
+        }
+        case 583: return is("bdbl(0xFFF8000000000000ull | c.fpscr)");
+        case 64: {
+            const u32 f = crfD(w), sh = 28 - 4 * crfS(w);
+            out = fmt("lt%u = (c.fpscr >> %u) & 1; gt%u = (c.fpscr >> %u) & 1; eq%u = (c.fpscr >> %u) & 1; so%u = (c.fpscr >> %u) & 1;", f, sh + 3,
+                      f, sh + 2, f, sh + 1, f, sh);
+            return true;
+        }
+        case 40: return is("fneg_(" + b + ")");
+        case 72: return done(fmt("%s = %s; %s = %s;", W(D).c_str(), W(B).c_str(), d.c_str(), b.c_str()));  // (with an lfs's bits)
+        case 136: return is("fnabs_(" + b + ")");
+        case 264: return is("fabs_(" + b + ")");
+        }
+        return false;
+    }
+    // Paired singles: two lanes computed into temporaries (operands may alias the destination). The
+    // second lanes always hold singles. The first may hold a double (a result of fmadd or lfd: the
+    // game does that); the arithmetic then takes it whole and rounds the result.
+    struct Op {
+        std::string e;  // the register
+        bool s;         // holds a single
+        std::string f() const { return "float(" + e + ")"; }
     };
-    switch (x9) {
-    case 266: arith(ovf ? "a_ + b_" : ra + " + " + rb, true, ra, rb); return true;           // add
-    case 10:  line(fmt("%s = addCarry(c, %s, %s);", rd.c_str(), ra.c_str(), rb.c_str())); rec(rd); return true;  // addc
-    case 138: line(fmt("%s = addeCarry(c, %s, %s);", rd.c_str(), ra.c_str(), rb.c_str())); rec(rd); return true; // adde
-    case 234: line(fmt("%s = addeCarry(c, %s, 0xFFFFFFFFu);", rd.c_str(), ra.c_str())); rec(rd); return true;   // addme
-    case 202: line(fmt("%s = addeCarry(c, %s, 0);", rd.c_str(), ra.c_str())); rec(rd); return true;             // addze
-    case 40:  arith(ovf ? "a_ + b_ + 1u" : rb + " - " + ra, true, "~" + ra, rb); return true;  // subf
-    case 8:   line(fmt("{ u64 t = u64(~%s) + %s + 1; %s = u32(t); c.ca = u32(t >> 32); }", ra.c_str(), rb.c_str(), rd.c_str())); rec(rd); return true;  // subfc
-    case 136: line(fmt("%s = addeCarry(c, ~%s, %s);", rd.c_str(), ra.c_str(), rb.c_str())); rec(rd); return true;  // subfe
-    case 232: line(fmt("%s = addeCarry(c, ~%s, 0xFFFFFFFFu);", rd.c_str(), ra.c_str())); rec(rd); return true;    // subfme
-    case 200: line(fmt("%s = addeCarry(c, ~%s, 0);", rd.c_str(), ra.c_str())); rec(rd); return true;              // subfze
-    case 104:  // neg
-        if (ovf) line(fmt("c.ov = %s == 0x80000000u; c.so |= c.ov;", ra.c_str()));
-        line(fmt("%s = 0u - %s;", rd.c_str(), ra.c_str()));
-        rec(rd);
-        return true;
-    case 235:  // mullw
-        if (ovf) line(fmt("{ s64 p = s64(s32(%s)) * s32(%s); c.ov = p != s32(p); c.so |= c.ov; }", ra.c_str(), rb.c_str()));
-        line(fmt("%s = u32(s32(%s) * s32(%s));", rd.c_str(), ra.c_str(), rb.c_str()));
-        rec(rd);
-        return true;
-    case 75: line(fmt("%s = u32((s64(s32(%s)) * s32(%s)) >> 32);", rd.c_str(), ra.c_str(), rb.c_str())); rec(rd); return true;
-    case 11: line(fmt("%s = u32((u64(%s) * %s) >> 32);", rd.c_str(), ra.c_str(), rb.c_str())); rec(rd); return true;
-    case 491:
-        if (ovf) line(fmt("c.ov = %s == 0 || (%s == 0x80000000u && %s == 0xFFFFFFFFu); c.so |= c.ov;", rb.c_str(), ra.c_str(), rb.c_str()));
-        line(fmt("%s = divw(s32(%s), s32(%s));", rd.c_str(), ra.c_str(), rb.c_str()));
-        rec(rd);
-        return true;
-    case 459:
-        if (ovf) line(fmt("c.ov = %s == 0; c.so |= c.ov;", rb.c_str()));
-        line(fmt("%s = divwu(%s, %s);", rd.c_str(), ra.c_str(), rb.c_str()));
-        rec(rd);
-        return true;
+    bool ps() {
+        const Op a0{F(A), n.sA}, b0{F(B), n.sB}, c0{F(C), n.sC}, a1{P(A), true}, b1{P(B), true}, c1{P(C), true};
+        auto lanes = [&](const std::string& e0, const std::string& e1, bool wide = false) {
+            return done(fmt("{ const %s t_ = %s; const float v_ = %s; %s = double(t_); %s = double(v_); }", wide ? "double" : "float", e0.c_str(),
+                            e1.c_str(), F(D).c_str(), P(D).c_str()));
+        };
+        auto bin = [](const char* o, const Op& x, const Op& y) {
+            return x.s && y.s ? x.f() + o + y.f() : "float(" + x.e + o + y.e + ")";
+        };
+        auto fma = [](const char* neg, const char* sub, const Op& x, const Op& y, const Op& z) {
+            return x.s && y.s && z.s ? fmt("%s__builtin_fmaf(%s, %s, %s%s)", neg, x.f().c_str(), y.f().c_str(), sub, z.f().c_str())
+                                     : fmt("%sfloat(fma_(%s, %s, %s%s))", neg, x.e.c_str(), y.e.c_str(), sub, z.e.c_str());
+        };
+        // a value moved: as it is
+        auto mv = [](const Op& x) { return x.s ? x.f() : x.e; };
+        switch (xo10(w)) {
+        case 0: case 32: out = fcmpText(crfD(w), F(A), F(B)); return true;
+        case 64: case 96: out = fcmpText(crfD(w), P(A), P(B)); return true;
+        case 40: return lanes("-" + mv(b0), "-" + b1.f(), !b0.s);
+        case 72: return lanes(mv(b0), b1.f(), !b0.s);
+        case 136: return lanes("-__builtin_fabs(" + mv(b0) + ")", "-__builtin_fabsf(" + b1.f() + ")", !b0.s);
+        case 264: return lanes("__builtin_fabs(" + mv(b0) + ")", "__builtin_fabsf(" + b1.f() + ")", !b0.s);
+        case 528: return lanes(mv(a0), b0.f(), !a0.s);
+        case 560: return lanes(mv(a0), b1.f(), !a0.s);
+        case 592: return lanes(a1.f(), b0.f());
+        case 624: return lanes(a1.f(), b1.f());
+        case 1014: out = fmt("dcbzl(c, u32(%s));", eaX().c_str()); return true;
+        }
+        switch (xo5(w)) {
+        case 10: return lanes(bin(" + ", a0, b1), c1.f());
+        case 11: return lanes(mv(c0), bin(" + ", a0, b1), !c0.s);
+        case 12: return lanes(bin(" * ", a0, c0), bin(" * ", a1, c0));
+        case 13: return lanes(bin(" * ", a0, c1), bin(" * ", a1, c1));
+        case 14: return lanes(fma("", "", a0, c0, b0), fma("", "", a1, c0, b1));
+        case 15: return lanes(fma("", "", a0, c1, b0), fma("", "", a1, c1, b1));
+        case 18: return lanes(bin(" / ", a0, b0), bin(" / ", a1, b1));
+        case 20: return lanes(bin(" - ", a0, b0), bin(" - ", a1, b1));
+        case 21: return lanes(bin(" + ", a0, b0), bin(" + ", a1, b1));
+        case 23: {
+            const bool s = c0.s && b0.s;
+            return lanes(a0.e + " >= 0.0 ? " + (s ? c0.f() : c0.e) + " : " + (s ? b0.f() : b0.e), a1.f() + " >= 0.0f ? " + c1.f() + " : " + b1.f(), !s);
+        }
+        case 24: return lanes(b0.s ? "1.0f / " + b0.f() : "float(1.0 / " + b0.e + ")", "1.0f / " + b1.f());
+        case 25: return lanes(bin(" * ", a0, c0), bin(" * ", a1, c1));
+        case 26: return lanes("float(1.0 / __builtin_sqrt(" + b0.e + "))", "float(1.0 / __builtin_sqrt(" + b1.e + "))");
+        case 28: return lanes(fma("", "-", a0, c0, b0), fma("", "-", a1, c1, b1));
+        case 29: return lanes(fma("", "", a0, c0, b0), fma("", "", a1, c1, b1));
+        case 30: return lanes(fma("-", "-", a0, c0, b0), fma("-", "-", a1, c1, b1));
+        case 31: return lanes(fma("-", "", a0, c0, b0), fma("-", "", a1, c1, b1));
+        }
+        const u32 x6 = (w >> 1) & 0x3F;
+        if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) {
+            psq(x6 & 1, true, x6 >= 38, (w >> 10) & 1, (w >> 7) & 7);
+            return true;
+        }
+        return false;
     }
-    // X-form: rS = bits 21-25, rA = destination for logical ops
-    const std::string rs = R(D);
-    switch (xo10(w)) {
-    case 0: line(fmt("c.cmps(%u, s32(%s), s32(%s));", crfD(w), ra.c_str(), rb.c_str())); return true;
-    case 32: line(fmt("c.cmpu(%u, %s, %s);", crfD(w), ra.c_str(), rb.c_str())); return true;
-    case 4:
-        if (D == 31) line(fmt("@F@ trap(c, %s); @R@", hex(pc).c_str()));
-        else line(fmt("if (%s) { @F@ trap(c, %s); @R@ }", trapCond(D, ra, rb).c_str(), hex(pc).c_str()));
-        return true;
-    case 19: line(rd + " = c.getcr();"); return true;
-    case 144: line(fmt("c.mtcrf(0x%02X, %s);", (w >> 12) & 0xFF, rs.c_str())); return true;
-    case 512: line(fmt("c.cr[%u] = u8((c.getxer() >> 28) & 15); c.so = c.ov = c.ca = 0;", crfD(w))); return true;
-    case 20: line(fmt("{ u32 ea = %s; c.resvAddr = ea; %s = rd32(ea); }", eaX(w).c_str(), rd.c_str())); return true;
-    case 150: line(fmt("{ u32 ea = %s; wr32(ea, %s); c.cr[0] = u8(2 | c.so); }", eaX(w).c_str(), rs.c_str())); return true;
-    // indexed loads/stores
-    case 23: line(fmt("%s = rd32(%s);", rd.c_str(), eaX(w).c_str())); return true;
-    case 87: line(fmt("%s = rd8(%s);", rd.c_str(), eaX(w).c_str())); return true;
-    case 279: line(fmt("%s = rd16(%s);", rd.c_str(), eaX(w).c_str())); return true;
-    case 343: line(fmt("%s = u32(s32(s16(rd16(%s))));", rd.c_str(), eaX(w).c_str())); return true;
-    case 534: line(fmt("%s = rd32r(%s);", rd.c_str(), eaX(w).c_str())); return true;
-    case 790: line(fmt("%s = rd16r(%s);", rd.c_str(), eaX(w).c_str())); return true;
-    case 55: case 119: case 311: case 375: {
-        const char* ld = xo10(w) == 55 ? "rd32(ea)" : xo10(w) == 119 ? "rd8(ea)" : xo10(w) == 311 ? "rd16(ea)" : "u32(s32(s16(rd16(ea))))";
-        line(fmt("{ u32 ea = %s + %s; %s = %s; %s = ea; }", ra.c_str(), rb.c_str(), rd.c_str(), ld, ra.c_str()));
-        return true;
+
+    bool insn() {
+        switch (op(w)) {
+        case 3: out = fmt("if (%s) trap(c, %s);", trapCond(D, R(A), hex(u32(simm(w)))).c_str(), hex(n.pc).c_str()); return true;
+        case 4: return ps();
+        case 7: set(D, fmt("u32(s32(%s) * %d)", R(A).c_str(), simm(w)), false); return true;
+        case 8: carry(D, "~" + R(A), hex(u32(simm(w))), "1", false); return true;
+        case 10: out = cmpText(crfD(w), "u32", R(A), hex(uimm(w))); return true;
+        case 11: out = cmpText(crfD(w), "s32", "s32(" + R(A) + ")", fmt("%d", simm(w))); return true;
+        case 12: case 13: carry(D, R(A), hex(u32(simm(w))), "", op(w) == 13); return true;
+        case 14: set(D, A ? R(A) + " + " + hex(u32(simm(w))) : hex(u32(simm(w))), false); return true;
+        case 15: set(D, A ? R(A) + " + " + hex(uimm(w) << 16) : hex(uimm(w) << 16), false); return true;
+        case 16: out = fmt("c.lr = %s;", hex(n.pc + 4).c_str()); return true;  // bcl $+4: reads the PC
+        case 17: out = "pipeSync();"; return true;  // sc (PPCSync): what is in the gather pipe goes on
+        case 19:
+            switch (xo10(w)) {
+            case 0:
+                for (u32 k = 0; k < 4; k++) out += fmt("%s = %s; ", CB(4 * crfD(w) + k).c_str(), CB(4 * crfS(w) + k).c_str());
+                return true;
+            case 150: return true;  // isync
+            case 33: out = fmt("%s = !(%s || %s);", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            case 129: out = fmt("%s = %s && !%s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            case 193:
+                if (A == B) out = CB(D) + " = false;";
+                else out = fmt("%s = %s != %s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str());
+                return true;
+            case 225: out = fmt("%s = !(%s && %s);", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            case 257: out = fmt("%s = %s && %s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            case 289:
+                if (A == B) out = CB(D) + " = true;";
+                else out = fmt("%s = %s == %s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str());
+                return true;
+            case 417: out = fmt("%s = %s || !%s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            case 449: out = fmt("%s = %s || %s;", CB(D).c_str(), CB(A).c_str(), CB(B).c_str()); return true;
+            }
+            return false;
+        case 20: {
+            const u32 m = rotMask(C, (w >> 1) & 31);
+            set(A, fmt("(rotl(%s, %u) & %s) | (%s & %s)", R(D).c_str(), B, hex(m).c_str(), R(A).c_str(), hex(~m).c_str()), rc(w));
+            return true;
+        }
+        case 21: {
+            const u32 m = rotMask(C, (w >> 1) & 31);
+            set(A, B == 0 ? fmt("%s & %s", R(D).c_str(), hex(m).c_str()) : fmt("rotl(%s, %u) & %s", R(D).c_str(), B, hex(m).c_str()), rc(w));
+            return true;
+        }
+        case 23: set(A, fmt("rotl(%s, %s) & %s", R(D).c_str(), R(B).c_str(), hex(rotMask(C, (w >> 1) & 31)).c_str()), rc(w)); return true;
+        case 24:
+            if (A == D && uimm(w) == 0) return true;  // nop
+            set(A, uimm(w) ? R(D) + " | " + hex(uimm(w)) : R(D), false);
+            return true;
+        case 25: set(A, R(D) + " | " + hex(uimm(w) << 16), false); return true;
+        case 26: set(A, R(D) + " ^ " + hex(uimm(w)), false); return true;
+        case 27: set(A, R(D) + " ^ " + hex(uimm(w) << 16), false); return true;
+        case 28: set(A, R(D) + " & " + hex(uimm(w)), true); return true;
+        case 29: set(A, R(D) + " & " + hex(uimm(w) << 16), true); return true;
+        case 31: return op31();
+        case 32: load(32, false, false, false); return true;
+        case 33: load(32, false, false, true); return true;
+        case 34: load(8, false, false, false); return true;
+        case 35: load(8, false, false, true); return true;
+        case 40: load(16, false, false, false); return true;
+        case 41: load(16, false, false, true); return true;
+        case 42: load(16, true, false, false); return true;
+        case 43: load(16, true, false, true); return true;
+        case 36: store(32, false, false); return true;
+        case 37: store(32, false, true); return true;
+        case 38: store(8, false, false); return true;
+        case 39: store(8, false, true); return true;
+        case 44: store(16, false, false); return true;
+        case 45: store(16, false, true); return true;
+        case 46: case 47:
+            if (io()) return false;
+            out = fmt("{ const u64 ea_ = %s;", eaD().c_str());
+            for (u32 r = D; r < 32; r++) {
+                const std::string ea = fmt("ea_ + %u", (r - D) * 4);
+                out += " " + (op(w) == 46 ? R(r) + " = " + ld(32, ea) + ";" : st(32, ea, R(r)));
+            }
+            out += " }";
+            return true;
+        case 48: loadF(32, false, false); return true;
+        case 49: loadF(32, false, true); return true;
+        case 50: loadF(64, false, false); return true;
+        case 51: loadF(64, false, true); return true;
+        case 52: storeF(32, false, false); return true;
+        case 53: storeF(32, false, true); return true;
+        case 54: storeF(64, false, false); return true;
+        case 55: storeF(64, false, true); return true;
+        case 56: case 57: case 60: case 61:
+            psq(op(w) >= 60, false, op(w) & 1, (w >> 15) & 1, (w >> 12) & 7);
+            return true;
+        case 59: return fp59();
+        case 63: return fp63();
+        }
+        return false;
     }
-    case 151: line(fmt("wr32(%s, %s);", eaX(w).c_str(), rs.c_str())); return true;
-    case 215: line(fmt("wr8(%s, %s);", eaX(w).c_str(), rs.c_str())); return true;
-    case 407: line(fmt("wr16(%s, %s);", eaX(w).c_str(), rs.c_str())); return true;
-    case 662: line(fmt("wr32r(%s, %s);", eaX(w).c_str(), rs.c_str())); return true;
-    case 918: line(fmt("wr16r(%s, %s);", eaX(w).c_str(), rs.c_str())); return true;
-    case 183: case 247: case 439: {
-        const char* st = xo10(w) == 183 ? "wr32" : xo10(w) == 247 ? "wr8" : "wr16";
-        line(fmt("{ u32 ea = %s + %s; %s(ea, %s); %s = ea; }", ra.c_str(), rb.c_str(), st, rs.c_str(), ra.c_str()));
-        return true;
-    }
-    case 535: line(fmt("%s = %s = s2d(rd32(%s));", F(D).c_str(), P(D).c_str(), eaX(w).c_str())); return true;
-    case 567: line(fmt("{ u32 ea = %s + %s; %s = %s = s2d(rd32(ea)); %s = ea; }", ra.c_str(), rb.c_str(), F(D).c_str(), P(D).c_str(), ra.c_str())); return true;
-    case 599: line(fmt("%s = bdbl(rd64(%s));", F(D).c_str(), eaX(w).c_str())); return true;
-    case 631: line(fmt("{ u32 ea = %s + %s; %s = bdbl(rd64(ea)); %s = ea; }", ra.c_str(), rb.c_str(), F(D).c_str(), ra.c_str())); return true;
-    case 663: line(fmt("wr32(%s, d2s(%s));", eaX(w).c_str(), F(D).c_str())); return true;
-    case 695: line(fmt("{ u32 ea = %s + %s; wr32(ea, d2s(%s)); %s = ea; }", ra.c_str(), rb.c_str(), F(D).c_str(), ra.c_str())); return true;
-    case 727: line(fmt("wr64(%s, dbits(%s));", eaX(w).c_str(), F(D).c_str())); return true;
-    case 759: line(fmt("{ u32 ea = %s + %s; wr64(ea, dbits(%s)); %s = ea; }", ra.c_str(), rb.c_str(), F(D).c_str(), ra.c_str())); return true;
-    case 983: line(fmt("wr32(%s, u32(dbits(%s)));", eaX(w).c_str(), F(D).c_str())); return true;
-    // (string loads and stores address registers by number: through the Ctx)
-    case 597: line(fmt("@F@ lswi(c, %u, %s, %u); @R@", D, A ? R(A).c_str() : "0u", B ? B : 32)); return true;
-    case 725: line(fmt("@F@ stswi(c, %u, %s, %u); @R@", D, A ? R(A).c_str() : "0u", B ? B : 32)); return true;
-    case 533: line(fmt("@F@ lswi(c, %u, %s, c.xerBytes); @R@", D, eaX(w).c_str())); return true;
-    case 661: line(fmt("@F@ stswi(c, %u, %s, c.xerBytes); @R@", D, eaX(w).c_str())); return true;
-    // logical / shifts (dest rA)
-    case 28: line(fmt("%s = %s & %s;", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 60: line(fmt("%s = %s & ~%s;", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 444:
-        if (D == B) line(fmt("%s = %s;", ra.c_str(), rs.c_str()));
-        else line(fmt("%s = %s | %s;", ra.c_str(), rs.c_str(), rb.c_str()));
-        rec(ra);
-        return true;
-    case 412: line(fmt("%s = %s | ~%s;", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 316: line(fmt("%s = %s ^ %s;", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 476: line(fmt("%s = ~(%s & %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 124: line(fmt("%s = ~(%s | %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 284: line(fmt("%s = ~(%s ^ %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 24: line(fmt("%s = slw(%s, %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 536: line(fmt("%s = srw(%s, %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 792: line(fmt("%s = sraw(c, %s, %s);", ra.c_str(), rs.c_str(), rb.c_str())); rec(ra); return true;
-    case 824: line(fmt("%s = srawi(c, %s, %u);", ra.c_str(), rs.c_str(), B)); rec(ra); return true;
-    case 26: line(fmt("%s = cntlzw(%s);", ra.c_str(), rs.c_str())); rec(ra); return true;
-    case 954: line(fmt("%s = u32(s32(s8(%s)));", ra.c_str(), rs.c_str())); rec(ra); return true;
-    case 922: line(fmt("%s = u32(s32(s16(%s)));", ra.c_str(), rs.c_str())); rec(ra); return true;
-    // system
-    case 83: line(rd + " = c.msr;"); return true;
-    case 146: line(fmt("@F@ mtmsr(c, %s, %s); @R@", rs.c_str(), hex(pc).c_str())); return true;  // (may take an interrupt)
-    case 210: line(fmt("mtsr(c, %u, %s);", A & 15, rs.c_str())); return true;
-    case 242: line(fmt("mtsr(c, %s >> 28, %s);", rb.c_str(), rs.c_str())); return true;
-    case 595: line(fmt("%s = mfsr(c, %u);", rd.c_str(), A & 15)); return true;
-    case 659: line(fmt("%s = mfsr(c, %s >> 28);", rd.c_str(), rb.c_str())); return true;
-    case 339: {
-        const u32 s = spr(w);
-        if (s == 8) line(rd + " = c.lr;");
-        else if (s == 9) line(rd + " = c.ctr;");
-        else if (s == 1) line(rd + " = c.getxer();");
-        else if (s >= 912 && s <= 919) line(fmt("%s = c.gqr[%u];", rd.c_str(), s - 912));
-        else line(fmt("%s = mfspr(c, %u);", rd.c_str(), s));
-        return true;
-    }
-    case 467: {
-        const u32 s = spr(w);
-        if (s == 8) line("c.lr = " + rs + ";");
-        else if (s == 9) line("c.ctr = " + rs + ";");
-        else if (s == 1) line("c.setxer(" + rs + ");");
-        else if (s >= 912 && s <= 919) line(fmt("c.gqr[%u] = %s;", s - 912, rs.c_str()));
-        else line(fmt("mtspr(c, %u, %s);", s, rs.c_str()));
-        return true;
-    }
-    case 371: line(fmt("%s = mftb(c, %u);", rd.c_str(), spr(w))); return true;
-    case 54: case 86: case 278: case 246: case 566: case 598: case 854:
-        return true;  // dcbst dcbf dcbt dcbtst tlbsync sync eieio
-    case 306: line(fmt("tlbie(c, %s);", rb.c_str())); return true;
-    case 470: line(fmt("dcbi(c, %s);", eaX(w).c_str())); return true;
-    case 982: line(fmt("icbi(c, %s);", eaX(w).c_str())); return true;
-    case 1014: line(fmt("dcbz(c, %s);", eaX(w).c_str())); return true;
-    }
-    return false;
+};
+
+template <class Fn>
+void eachBit(u32 m, Fn fn) {
+    for (u32 i = 0; i < 32; i++)
+        if (m >> i & 1) fn(i);
 }
 
-bool Emitter::fp59(u32 w, std::string& o) const {
-    const u32 D = rD(w), A = rA(w), B = rB(w), C = rC(w);
-    auto line = [&](const std::string& s) { o += "    " + s + "\n"; };
-    std::string e;
-    switch (xo5(w)) {
-    case 18: e = fmt("%s / %s", F(A).c_str(), F(B).c_str()); break;
-    case 20: e = fmt("%s - %s", F(A).c_str(), F(B).c_str()); break;
-    case 21: e = fmt("%s + %s", F(A).c_str(), F(B).c_str()); break;
-    case 22: e = fmt("__builtin_sqrt(%s)", F(B).c_str()); break;
-    case 24: line(fmt("%s = %s = fres(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); goto done;
-    case 25: e = fmt("%s * %s", F(A).c_str(), F(C).c_str()); break;
-    case 28: e = fmt("fma_(%s, %s, -%s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
-    case 29: e = fmt("fma_(%s, %s, %s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
-    case 30: e = fmt("-fma_(%s, %s, -%s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
-    case 31: e = fmt("-fma_(%s, %s, %s)", F(A).c_str(), F(C).c_str(), F(B).c_str()); break;
-    default: return false;
+// registers to the Ctx / from it
+std::string flushText(const RegSet& s) {
+    std::string o;
+    eachBit(s.g, [&](u32 i) { o += fmt("c.r[%u] = r%u; ", i, i); });
+    eachBit(s.f, [&](u32 i) { o += fmt("c.f[%u] = f%u; ", i, i); });
+    eachBit(s.p, [&](u32 i) { o += fmt("c.ps1[%u] = p%u; ", i, i); });
+    for (u32 i = 0; i < 8; i++) {
+        const u32 b = (s.c >> (4 * i)) & 15;
+        if (b == 15) o += fmt("c.cr[%u] = crPack(lt%u, gt%u, eq%u, so%u); ", i, i, i, i, i);
+        else if (b) eachBit(b, [&](u32 k) { o += fmt("c.setcrbit(%u, %s); ", 4 * i + k, CB(4 * i + k).c_str()); });
     }
-    line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), e.c_str()));
-done:
-    if (rc(w)) line("c.setcr1();");
-    return true;
+    if (s.x & flow::kXCtr) o += "c.ctr = ctr; ";
+    if (s.x & flow::kXCa) o += "c.ca = ca; ";
+    return o;
+}
+std::string crLoad(u32 bit) { return fmt("(c.cr[%u] >> %u) & 1", bit >> 2, 3 - (bit & 3)); }
+std::string reloadText(const RegSet& s) {
+    std::string o;
+    eachBit(s.g, [&](u32 i) { o += fmt(" r%u = c.r[%u];", i, i); });
+    eachBit(s.f, [&](u32 i) { o += fmt(" f%u = c.f[%u];", i, i); });
+    eachBit(s.p, [&](u32 i) { o += fmt(" p%u = c.ps1[%u];", i, i); });
+    eachBit(s.c, [&](u32 i) { o += " " + CB(i) + " = " + crLoad(i) + ";"; });
+    if (s.x & flow::kXCtr) o += " ctr = c.ctr;";
+    if (s.x & flow::kXCa) o += " ca = c.ca != 0;";
+    return o;
 }
 
-bool Emitter::fp63(u32 w, std::string& o) const {
-    const u32 D = rD(w), A = rA(w), B = rB(w), C = rC(w);
-    auto line = [&](const std::string& s) { o += "    " + s + "\n"; };
-    auto fin = [&]() {
-        if (rc(w)) line("c.setcr1();");
-        return true;
-    };
-    switch (xo5(w)) {
-    case 18: line(fmt("%s = %s / %s;", F(D).c_str(), F(A).c_str(), F(B).c_str())); return fin();
-    case 20: line(fmt("%s = %s - %s;", F(D).c_str(), F(A).c_str(), F(B).c_str())); return fin();
-    case 21: line(fmt("%s = %s + %s;", F(D).c_str(), F(A).c_str(), F(B).c_str())); return fin();
-    case 22: line(fmt("%s = __builtin_sqrt(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    case 23: line(fmt("%s = fsel(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
-    case 25: line(fmt("%s = %s * %s;", F(D).c_str(), F(A).c_str(), F(C).c_str())); return fin();
-    case 26: line(fmt("%s = frsqrte(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    case 28: line(fmt("%s = fma_(%s, %s, -%s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
-    case 29: line(fmt("%s = fma_(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
-    case 30: line(fmt("%s = -fma_(%s, %s, -%s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
-    case 31: line(fmt("%s = -fma_(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
+}  // namespace
+
+// ------------------------------------------------------------------------------------------
+void NodeText::text(const FuncInfo& fi, Node& n) const {
+    n.pre.clear();
+    n.cond.clear();
+    n.expr.clear();
+    const u32 w = n.w;
+    if (n.k == NK::Op) {
+        Text t(fi, n);
+        if (!t.insn()) t.out = fmt("illegal(c, %s, %s);", hex(n.pc).c_str(), hex(w).c_str());
+        n.pre = std::move(t.out);
+        return;
     }
-    switch (xo10(w)) {
-    case 0: case 32: line(fmt("c.fcmp(%u, %s, %s);", crfD(w), F(A).c_str(), F(B).c_str())); return true;
-    case 12: line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); return fin();
-    case 14: line(fmt("%s = ctiwBits(fctiw(c, %s, false));", F(D).c_str(), F(B).c_str())); return fin();
-    case 15: line(fmt("%s = ctiwBits(fctiw(c, %s, true));", F(D).c_str(), F(B).c_str())); return fin();
-    case 38: line(fmt("c.fpscr |= 0x%08Xu;", 0x80000000u >> D)); return fin();
-    case 70: line(fmt("c.fpscr &= ~0x%08Xu;", 0x80000000u >> D)); return fin();
-    case 134: {
-        const u32 sh = 28 - 4 * crfD(w);
-        line(fmt("c.fpscr = (c.fpscr & ~0x%08Xu) | 0x%08Xu;", 0xFu << sh, ((w >> 12) & 0xF) << sh));
-        return fin();
+    if (op(w) == 16 || (op(w) == 19 && (xo10(w) == 16 || xo10(w) == 528))) {
+        const bool ctrBranch = op(w) == 19 && xo10(w) == 528;
+        const u32 bo = ctrBranch ? BO(w) | 4 : BO(w);
+        if (!(bo & 4)) n.pre = "ctr = ctr - 1;";
+        const std::string c = condText(bo, BI(w));
+        if (c != "true") n.cond = c;
+        if (ctrBranch) n.expr = "ctr";
+        else if (op(w) == 19 && n.k == NK::Dispatch) n.expr = "c.lr";
     }
-    case 711: {
-        const u32 fm = (w >> 17) & 0xFF;
-        u32 m = 0;
-        for (int i = 0; i < 8; i++)
-            if (fm & (0x80u >> i)) m |= 0xF0000000u >> (4 * i);
-        line(fmt("c.fpscr = (c.fpscr & ~0x%08Xu) | (u32(dbits(%s)) & 0x%08Xu);", m, F(B).c_str(), m));
-        return fin();
-    }
-    case 583: line(fmt("%s = bdbl(0xFFF8000000000000ull | c.fpscr);", F(D).c_str())); return fin();
-    case 64: line(fmt("c.cr[%u] = u8((c.fpscr >> %u) & 15);", crfD(w), 28 - 4 * crfS(w))); return true;
-    case 40: line(fmt("%s = fneg_(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    case 72: line(fmt("%s = %s;", F(D).c_str(), F(B).c_str())); return fin();
-    case 136: line(fmt("%s = fnabs_(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    case 264: line(fmt("%s = fabs_(%s);", F(D).c_str(), F(B).c_str())); return fin();
-    }
-    return false;
 }
 
-bool Emitter::ps(const Function&, u32 pc, u32 w, std::string& o) const {
-    (void)pc;
-    const u32 D = rD(w), A = rA(w), B = rB(w), C = rC(w);
-    auto line = [&](const std::string& s) { o += "    " + s + "\n"; };
-    auto fin = [&]() {
-        if (rc(w)) line("c.setcr1();");
-        return true;
-    };
-    // two lanes computed from temporaries (operands may alias the destination)
-    auto lanes = [&](const std::string& e0, const std::string& e1, bool round) {
-        const char* rs = round ? "rsingle" : "";
-        line(fmt("{ double a0 = %s, a1 = %s, b0 = %s, b1 = %s, c0 = %s, c1 = %s; (void)a0; (void)a1; (void)b0; (void)b1; (void)c0; (void)c1; "
-                 "%s = %s(%s); %s = %s(%s); }",
-                 F(A).c_str(), P(A).c_str(), F(B).c_str(), P(B).c_str(), F(C).c_str(), P(C).c_str(), F(D).c_str(), rs,
-                 e0.c_str(), P(D).c_str(), rs, e1.c_str()));
-        return fin();
-    };
-    switch (xo10(w)) {
-    case 0: case 32: line(fmt("c.fcmp(%u, %s, %s);", crfD(w), F(A).c_str(), F(B).c_str())); return true;
-    case 64: case 96: line(fmt("c.fcmp(%u, %s, %s);", crfD(w), P(A).c_str(), P(B).c_str())); return true;
-    case 40: return lanes("fneg_(b0)", "fneg_(b1)", false);
-    case 72: return lanes("b0", "b1", false);
-    case 136: return lanes("fnabs_(b0)", "fnabs_(b1)", false);
-    case 264: return lanes("fabs_(b0)", "fabs_(b1)", false);
-    case 528: return lanes("a0", "b0", false);
-    case 560: return lanes("a0", "b1", false);
-    case 592: return lanes("a1", "b0", false);
-    case 624: return lanes("a1", "b1", false);
-    case 1014: line(fmt("dcbzl(c, %s);", eaX(w).c_str())); return true;
-    }
-    switch (xo5(w)) {
-    case 10: return lanes("rsingle(a0 + b1)", "c1", false);
-    case 11: return lanes("c0", "rsingle(a0 + b1)", false);
-    case 12: return lanes("a0 * c0", "a1 * c0", true);
-    case 13: return lanes("a0 * c1", "a1 * c1", true);
-    case 14: return lanes("fma_(a0, c0, b0)", "fma_(a1, c0, b1)", true);
-    case 15: return lanes("fma_(a0, c1, b0)", "fma_(a1, c1, b1)", true);
-    case 18: return lanes("a0 / b0", "a1 / b1", true);
-    case 20: return lanes("a0 - b0", "a1 - b1", true);
-    case 21: return lanes("a0 + b0", "a1 + b1", true);
-    case 23: return lanes("fsel(a0, c0, b0)", "fsel(a1, c1, b1)", false);
-    case 24: return lanes("fres(b0)", "fres(b1)", false);
-    case 25: return lanes("a0 * c0", "a1 * c1", true);
-    case 26: return lanes("frsqrte(b0)", "frsqrte(b1)", true);
-    case 28: return lanes("fma_(a0, c0, -b0)", "fma_(a1, c1, -b1)", true);
-    case 29: return lanes("fma_(a0, c0, b0)", "fma_(a1, c1, b1)", true);
-    case 30: return lanes("-fma_(a0, c0, -b0)", "-fma_(a1, c1, -b1)", true);
-    case 31: return lanes("-fma_(a0, c0, b0)", "-fma_(a1, c1, b1)", true);
-    }
-    const u32 x6 = (w >> 1) & 0x3F;
-    if (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) {
-        const bool st = x6 & 1, upd = x6 >= 38;
-        const u32 W = (w >> 10) & 1, I = (w >> 7) & 7;
-        std::string ea = upd ? fmt("%s + %s", R(A).c_str(), R(B).c_str()) : eaX(w);
-        line(psq(st, D, ea, W, I, upd ? " " + R(A) + " = ea;" : ""));
-        return true;
-    }
-    return false;
-}
+std::string Emitter::fn(u32 a) const { return fmt("f_%08X", a); }
 
 void Emitter::function(const Function& f, std::string& o, const std::string& name, size_t index) const {
+    const FuncInfo& fi = prog_.info(f.entry);
+    std::vector<flow::Live> live;
+    std::vector<RegSet> dirty;
+    prog_.liveness(fi, live);
+    prog_.dirtiness(fi, live, dirty);
+    const size_t N = fi.nodes.size();
+    auto falls = [](const Node& n) { return n.k == NK::Op || n.k == NK::Call || n.k == NK::Dispatch || n.conditional; };
+    std::vector<uint8_t> label(N, 0);
+    for (size_t i = 0; i < N; i++) {
+        const Node& n = fi.nodes[i];
+        if (n.k == NK::Jump) label[size_t(n.to)] = 1;
+        for (auto& c : n.cases)
+            if (c.second >= 0) label[size_t(c.second)] = 1;
+        if (falls(n) && n.next != int(i) + 1) label[size_t(n.next)] = 1;
+    }
+    if (fi.entry != 0) label[size_t(fi.entry)] = 1;
+
     std::string body;
     bool usesJb = false;
-    const bool needEntryGoto = !f.insns.empty() && f.insns.front() != f.entry;
-    for (size_t i = 0; i < f.insns.size(); i++) {
-        const u32 pc = f.insns[i];
-        const u32 w = img_.word(pc);
-        if (f.labels.count(pc) || (needEntryGoto && pc == f.entry)) body += fmt("L_%08X:\n", pc);
-        body += fmt("    // %08X: %08X\n", pc, w);
-        if (!insn(f, pc, w, body, usesJb)) body += fmt("    @F@ illegal(c, %s, %s);\n", hex(pc).c_str(), hex(w).c_str());
-        if (f.tailEntries.count(pc)) body += fmt("    %s %s\n", callTo(pc + 4, pc, false).c_str(), ret(f, false).c_str());
+    u32 inl = 0;
+    // interrupts are taken on the guest's stack: r1 has to be right
+    auto irq = [&](u32 pc, const char* call) {
+        return fmt("%s%s(c, %s);", fi.touched.g & 2 ? "c.r[1] = r1; " : "", call, hex(pc).c_str());
+    };
+    for (size_t i = 0; i < N; i++) {
+        const Node& n = fi.nodes[i];
+        if (label[i]) body += fmt("N_%zu:;\n", i);
+        if (n.inlined != inl) {
+            inl = n.inlined;
+            body += inl ? fmt("    // --- %08X expanded\n", inl) : std::string("    // ---\n");
+        }
+        body += fmt("    // %08X: %08X\n", n.pc, n.w);
+        if (!n.pre.empty()) body += "    " + n.pre + "\n";
+        const RegSet now = dirty[i] | n.def;
+        std::string act;
+        switch (n.k) {
+        case NK::Op: break;
+        case NK::Jump:
+            if (n.idle) act = irq(fi.nodes[size_t(n.to)].pc, "idleWait") + " ";
+            else if (n.poll) act = "if (g_irqPending) [[unlikely]] { " + irq(fi.nodes[size_t(n.to)].pc, "safepoint") + " } ";
+            if (act.empty() && !n.conditional && n.to == int(i) + 1) break;
+            act += fmt("goto N_%d;", n.to);
+            break;
+        case NK::Call: {
+            const bool known = an_.funcs.count(n.target) != 0;
+            act = fmt("c.lr = %s; ", hex(n.pc + 4).c_str()) + flushText(prog_.flushSet(fi, n, now));
+            if (n.cold) {
+                act = "{ SavedRegs s_; coldSave(c, s_); " + act + fn(n.target) + "(c); coldBack(c, s_); }";
+            } else if (n.saveCtx && known) {
+                act += fmt("RT_SAVECTX_CALL(c, %s, jb);", fn(n.target).c_str());
+                usesJb = true;
+            } else {
+                act += known ? fn(n.target) + "(c);" : fmt("dispatch(c, %s);", hex(n.target).c_str());
+            }
+            act += reloadText(prog_.reloadSet(fi, n, live));
+            break;
+        }
+        case NK::Dispatch:
+            act = fmt("{ const u32 t_ = %s; c.lr = %s; ", n.expr.c_str(), hex(n.pc + 4).c_str()) + flushText(prog_.flushSet(fi, n, now)) +
+                  "callPtr(c, t_);" + reloadText(prog_.reloadSet(fi, n, live)) + " }";
+            break;
+        case NK::Ret: act = flushText(prog_.flushSet(fi, n, now)) + "return;"; break;
+        case NK::Tail:
+            act = flushText(prog_.flushSet(fi, n, now)) +
+                  (an_.funcs.count(n.target) ? fn(n.target) + "(c);" : fmt("dispatch(c, %s);", hex(n.target).c_str())) + " return;";
+            break;
+        case NK::DispTail: act = flushText(prog_.flushSet(fi, n, now)) + "callPtr(c, ctr); return;"; break;
+        case NK::Switch:
+            act = "switch (ctr) {";
+            for (auto& [t, to] : n.cases)
+                if (to >= 0) act += fmt(" case %s: goto N_%d;", hex(t).c_str(), to);
+            // (the code checked the index against the table's size)
+            act += " default: " + flushText(prog_.flushSet(fi, n, now)) + fmt("strayJump(c, ctr, %s); return; }", hex(n.pc).c_str());
+            break;
+        case NK::End:
+            act = flushText(prog_.flushSet(fi, n, now));
+            if (flowOf(n.w) == Flow::Rfi) act += fmt("rfi(c, %s);", hex(n.pc).c_str());
+            else act += fmt("illegal(c, %s, %s);", hex(n.pc).c_str(), hex(n.w).c_str());
+            break;
+        }
+        if (!act.empty()) {
+            if (n.guard) body += fmt("    if (g_fnFlags[%u]) [[unlikely]] { ", index_.at(n.guard)) + act + " }\n";
+            else if (n.conditional) body += "    if (" + n.cond + ") { " + act + " }\n";
+            else body += "    " + act + "\n";
+        }
+        if (falls(n) && n.next != int(i) + 1) body += fmt("    goto N_%d;\n", n.next);
     }
-    body += "    @F@\n";  // (falling off the end: a return)
+
+    // the locals: what is read before it is written comes from the Ctx
     std::string decl;
-    // A jump buffer (OSSaveContext's caller) keeps the Ctx: locals would not survive its second return.
-    body = regCache_ && !usesJb ? cacheRegisters(body, decl) : stripMarkers(body);
-    o += "void " + name + "(Ctx& c) {\n";
+    auto declare = [&](const char* type, u32 used, u32 loaded, const char* local, const char* ctx) {
+        std::string d;
+        eachBit(used, [&](u32 i) {
+            d += fmt("%s%s%u = ", d.empty() ? "" : ", ", local, i) + (loaded >> i & 1 ? fmt("c.%s[%u]", ctx, i) : std::string("0"));
+        });
+        if (!d.empty()) decl += fmt("    %s ", type) + d + ";\n";
+    };
+    const RegSet& t = fi.touched;
+    const RegSet& e = fi.entryLive;
+    declare("u32", t.g, e.g, "r", "r");
+    declare("double", t.f, e.f, "f", "f");
+    declare("double", t.p, e.p, "p", "ps1");
+    if (t.c) {
+        std::string d;
+        eachBit(t.c, [&](u32 i) { d += (d.empty() ? "" : ", ") + CB(i) + " = " + (e.c >> i & 1 ? crLoad(i) : std::string("false")); });
+        decl += "    bool " + d + ";\n";
+    }
+    if (t.x & flow::kXCtr) decl += fmt("    u32 ctr = %s;\n", e.x & flow::kXCtr ? "c.ctr" : "0");
+    if (t.x & flow::kXCa) decl += fmt("    bool ca = %s;\n", e.x & flow::kXCa ? "c.ca != 0" : "false");
+    {
+        u32 raw = 0;  // the wN in use
+        for (const Node& n : fi.nodes)
+            for (size_t p = n.pre.find('w'); p != std::string::npos; p = n.pre.find('w', p + 1)) {
+                if (p && (isalnum((unsigned char)(n.pre[p - 1])) || n.pre[p - 1] == '_' || n.pre[p - 1] == '.')) continue;
+                if (p + 1 >= n.pre.size() || !isdigit((unsigned char)(n.pre[p + 1]))) continue;
+                const u32 k = u32(atoi(n.pre.c_str() + p + 1));
+                if (k < 32) raw |= 1u << k;
+            }
+        std::string d;
+        eachBit(raw, [&](u32 i) { d += fmt("%sw%u = 0", d.empty() ? "" : ", ", i); });
+        if (!d.empty()) decl += "    u32 " + d + ";\n";
+    }
+    o += "void " + name + "(Ctx& __restrict c) {\n";
     // the function's flag (g_fnFlags, its index in the table): traced (R2_TRACE, R2_LOGFN, the
     // watchdog) or its code changed by a mod or on the disc (code_patch.cpp) - then the runtime
     // may run it in the interpreter instead, from the code in guest memory
     o += fmt("    if (g_fnFlags[%zu]) [[unlikely]] {\n        if (fnEntry(c, %s, %zu)) return;\n    }\n", index,
              hex(f.entry).c_str(), index);
+    o += "    u8* const m = g_base;\n";
     if (usesJb) o += "    JmpBuf jb;\n";
     o += decl;
-    if (needEntryGoto) o += fmt("    goto L_%08X;\n", f.entry);
+    if (fi.entry != 0) o += fmt("    goto N_%d;\n", fi.entry);
     o += body;
     o += "}\n\n";
 }
 
 bool Emitter::write(const std::string& outDir, int files) {
     std::vector<const Function*> list;
-    for (auto& [e, f] : an_.funcs) list.push_back(&f);
+    for (auto& [e, f] : an_.funcs) index_[e] = u32(list.size()), list.push_back(&f);
 
     // header: the hooks (hle_<name>, src/runtime) are shared by every release; the release's own
     // code and its functions' flags live in namespace rt::<release> (one program holds several)
     const std::string& region = cfg_.region;
     {
-        std::string h = "// Generated by mgsrecomp. Do not edit.\n#pragma once\n#include \"ctx.h\"\n\nnamespace rt {\n";
+        std::string h = "// Generated by mgsrecomp. Do not edit.\n#pragma once\n#include \"gen.h\"\n\nnamespace rt {\n";
         for (auto& [a, n] : cfg_.hooks) h += "void hle_" + n + "(Ctx& c);\n";
         h += "namespace " + region + " {\nextern RT_LOCAL u8 g_fnFlags[];\n";  // (ctx.h: one load on Android)
         for (auto* f : list) {

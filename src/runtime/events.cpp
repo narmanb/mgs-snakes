@@ -283,6 +283,7 @@ void wakeGuest() { raisePending(); }
 u64 g_idleWaits = 0;  // R2_GX_LOG statistics
 
 void idleWait(Ctx& c, u32 pc) {
+    pipeSync();
     if (!g_irqPending && !g_irqLine) {
         g_idleWaits++;
         // The timer thread signals when an event is due; the timeout only bounds a missed wake.

@@ -239,7 +239,7 @@ void applyRumble() {  // JoystickAccess held
         u16 lo = 0, hi = 0;
         if (PADGetRumbleIntensity(0, &lo, &hi) && (lo != v || hi != v) && PADSetRumbleIntensity(0, v, v)) {
             static int lines = 0;
-            if (lines++ < 20) logf("input", "vibration %d%%: the controller's motors at %.0f%% of their range", strength, v * 100.0 / 65535.0);
+            if (lines++ < 20) logf("input", "vibration %d%%: the motors at %.0f%% of their range", strength, v * 100.0 / 65535.0);
             if (s_rumbleSent[0] == PAD_MOTOR_RUMBLE) s_rumbleSent[0] = ~0u;  // (a running motor takes the new strength)
         }
     }
@@ -248,6 +248,10 @@ void applyRumble() {  // JoystickAccess held
         if (strength == 0 && cmd == PAD_MOTOR_RUMBLE) cmd = PAD_MOTOR_STOP;
         if (cmd != s_rumbleSent[i]) {
             s_rumbleSent[i] = cmd;
+            if (static bool told = false; !told && cmd == PAD_MOTOR_RUMBLE && !preview) {
+                told = true;  // (for reports of no vibration: did the game ask for any?)
+                logf("input", "the game's first vibration, sent to port %u", i + 1);
+            }
             // (Android: SDL's rumble is a Java call; the game asks for it on a guest fiber)
             onHostStack([&] { PADControlMotor(i, cmd); });
         }
@@ -298,6 +302,20 @@ void followActiveController() {  // JoystickAccess held
 
 bool s_port1PlayStation = false;  // port 1's controller is a PlayStation one (button prompts)
 
+// What shakes when the game rumbles (issue #66). A controller's motors are what SDL reports: on Android
+// only those the system can drive (Android 12 and later, over its own driver for the controller), and
+// with none of those the phone or tablet vibrates instead, if it can (Aurora patch 0067).
+const char* vibrationText(SDL_Gamepad* g) {  // JoystickAccess held
+    if (SDL_GetBooleanProperty(SDL_GetGamepadProperties(g), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false))
+        return PADGetForceDeviceRumble(0) ? "on this device (chosen; the controller has motors too)" : "the controller's motors";
+#ifdef __ANDROID__
+    return PADSupportsRumbleIntensity(0) ? "on this device (the controller has no motors Android can drive)"
+                                         : "none (no motors Android can drive, in the controller or this device)";
+#else
+    return "none reported by the controller";
+#endif
+}
+
 // the session log says which controller port 1 has whenever that changes (automatic or taken over)
 void logPort1() {  // JoystickAccess held
     static aurora::input::SourceId s_logged = 0;
@@ -316,9 +334,9 @@ void logPort1() {  // JoystickAccess held
                            : cs == SDL_JOYSTICK_CONNECTION_WIRELESS ? "wireless"
                                                                     : "connection unknown";
         const bool steamVirtual = SDL_GetGamepadVendor(g) == 0x28DE && SDL_GetGamepadProduct(g) == 0x11FF;
-        logf("input", "port 1 controller: '%s' (vid %04x, pid %04x, type %s, %s)%s", SDL_GetGamepadName(g), SDL_GetGamepadVendor(g),
-             SDL_GetGamepadProduct(g), typeName ? typeName : "standard", conn,
-             steamVirtual ? "; Steam Input's virtual pad (Steam reads the real controller)" : "");
+        logf("input", "port 1 controller: '%s' (vid %04x, pid %04x, type %s, %s)%s; vibration: %s", SDL_GetGamepadName(g),
+             SDL_GetGamepadVendor(g), SDL_GetGamepadProduct(g), typeName ? typeName : "standard", conn,
+             steamVirtual ? "; Steam Input's virtual pad (Steam reads the real controller)" : "", vibrationText(g));
     } else
         logf("input", "port 1 controller: none (keyboard only)");
 }
@@ -648,6 +666,21 @@ void rumble(int chan, u32 cmd) {
     }
     s_rumbleWant[chan] = cmd;
     if (JoystickAccess joy; joy) applyRumble();  // else at the next poll
+}
+
+int vibrationDevice() {
+    if (!s_pads) return -1;
+    static int last = -1;  // (the controllers are being scanned: as before)
+    if (JoystickAccess joy; joy) last = !PADCanForceDeviceRumble(0) ? -1 : PADGetForceDeviceRumble(0) ? 1 : 0;
+    return last;
+}
+void setVibrationDevice(int which) {
+    if (!s_pads) return;
+    if (JoystickAccess joy; joy) {
+        PADControlMotor(0, PAD_MOTOR_STOP);  // (what shakes now, before the other takes over)
+        s_rumbleSent[0] = ~0u;
+        if (PADSetForceDeviceRumble(0, which == 1)) logf("input", "vibration on %s", which == 1 ? "this device" : "the controller");
+    }
 }
 
 // The Vibration row changed: a quarter second of rumble at the new strength (none at 0%). The menu

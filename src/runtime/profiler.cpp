@@ -33,9 +33,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include <SDL3/SDL_power.h>
 #include <aurora/gfx.h>
 
-#include "hw/gx_fifo.h"
+#include "hw/gx_fifo.h"  // (padState)
 #include "hw/musyx_dsp.h"
 #include "runtime.h"
 #ifdef __ANDROID__
@@ -350,12 +351,19 @@ void stallReport(const std::vector<StallSample>& samples, double ms, bool ongoin
 #endif
 #endif
 
+// How long without a frame counts as a stall: 250 ms; R2_STALL_MS=<ms> (tests) for shorter hitches, sampled
+// every millisecond then
+int stallTestMs() {
+    static const int ms = getenv("R2_STALL_MS") ? std::clamp(atoi(getenv("R2_STALL_MS")), 10, 1000) : 0;
+    return ms;
+}
+
 #ifdef _WIN32
 void stallWatchdog(HANDLE thread) {
-    constexpr u64 kStall = kTbClock / 4;        // 250 ms without a frame
+    const u64 kStall = stallTestMs() ? kTbClock * u64(stallTestMs()) / 1000 : kTbClock / 4;  // 250 ms without a frame
     constexpr u64 kInterim = 10 * kTbClock;     // a longer one is reported every 10 s meanwhile
     for (;;) {
-        Sleep(20);
+        Sleep(stallTestMs() ? 2 : 20);
         const u64 last = s_lastPresent.load(std::memory_order_relaxed);
         if (!last || tbNow() - last < kStall) continue;
         std::vector<StallSample> samples;
@@ -363,7 +371,7 @@ void stallWatchdog(HANDLE thread) {
         while (s_lastPresent.load(std::memory_order_relaxed) == last) {
             StallSample s{};
             if (sampleStack(thread, s.f, kStallDepth)) samples.push_back(s);
-            Sleep(5);
+            Sleep(stallTestMs() ? 1 : 5);
             const u64 now = tbNow();
             if (now - reported >= kInterim && s_lastPresent.load(std::memory_order_relaxed) == last) {
                 stallReport(samples, double(now - last) * 1000.0 / double(kTbClock), true);
@@ -381,9 +389,10 @@ void stallWatchdog(HANDLE thread) {
 }
 #else
 void stallWatchdog() {
-    constexpr u64 kStall = kTbClock / 4, kInterim = 10 * kTbClock;
+    const u64 kStall = stallTestMs() ? kTbClock * u64(stallTestMs()) / 1000 : kTbClock / 4;
+    constexpr u64 kInterim = 10 * kTbClock;
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(stallTestMs() ? 2 : 20));
         const u64 last = s_lastPresent.load(std::memory_order_relaxed);
         if (!last || tbNow() - last < kStall) continue;
         u64 reported = last;
@@ -395,7 +404,7 @@ void stallWatchdog() {
             StallSample smp{};
             if (sampleStack(smp)) samples.push_back(smp);
 #endif
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(stallTestMs() ? 1 : 5));
             const u64 now = tbNow();
             if (now - reported >= kInterim && s_lastPresent.load(std::memory_order_relaxed) == last) {
 #ifdef R2_STALL_SAMPLES_SIGNAL
@@ -429,6 +438,9 @@ void stallWatchdog() {
 struct PerfWindow {
     u64 start = 0, last = 0, frames = 0, slow = 0, longest = 0, draws = 0, idleAtStart = 0, present = 0;
     u64 auroraWaitAtStart = 0, presentsAtStart = 0, acquireAtStart = 0, presentAtStart = 0;
+    u64 clockAt = 0, slowClockAt = 0;              // when the processor's clock was last measured
+    double clockSum = 0, slowClock = 0;            // GHz: over the window's measurements, the lowest at a slow frame
+    u32 clocks = 0;
 #ifdef __ANDROID__
     static constexpr u64 kBinTicks = kTbClock / 2000;  // 0.5 ms; final bucket is open-ended
     std::array<unsigned, 501> histogram{};
@@ -463,6 +475,62 @@ PerfWindow s_perf;
 #ifdef __ANDROID__
 bool s_menuPaused = false, s_appBackground = false;
 #endif
+
+// The clock the game thread's core runs at right now, in GHz: a chain of additions and exclusive ors, each
+// needing the one before and taking one cycle, timed. Laptops on battery, power limits and Linux's governors
+// run a core at half its speed or less, and no log said so (issues #45, #47, #54, #61: the game needing two or
+// three times as long for the same frame). The best of three short runs (~0.1 ms in all): an interrupt in one
+// of them does not count.
+double coreGhz() {
+    constexpr u32 kSteps = 48000;  // (96,000 cycles)
+    static volatile u64 s_seed = 0x9E3779B97F4A7C15ull, s_sink = 0;
+    double best = 0;
+    for (int run = 0; run < 3; run++) {
+        u64 x = s_seed;
+        const u64 y = s_seed | 1;
+        const u64 t0 = tbNow();
+        for (u32 i = 0; i < kSteps; i++) {
+            x = (x ^ i) + y;
+#if defined(__clang__) || defined(__GNUC__)
+            asm volatile("" : "+r"(x));  // (one step at a time: the loop is not rewritten)
+#endif
+        }
+        const u64 tb = tbNow() - t0;
+        s_sink = x;
+        if (tb) best = std::max(best, 2.0 * kSteps * double(kTbClock) / double(tb) / 1e9);
+    }
+    return best;
+}
+
+// Every 5 s, and at slow frames (twice a second at most): what the core did when a frame came late
+void clockTick(PerfWindow& w, u64 now, bool slowFrame) {
+    if (now - w.clockAt >= 5 * kTbClock) {
+        w.clockAt = now;
+        w.clockSum += coreGhz();
+        w.clocks++;
+    } else if (slowFrame && now - w.slowClockAt >= kTbClock / 2) {
+        w.slowClockAt = now;
+        const double ghz = coreGhz();
+        if (w.slowClock == 0 || ghz < w.slowClock) w.slowClock = ghz;
+    }
+}
+
+std::string clockText(const PerfWindow& w) {
+    if (!w.clocks) return {};
+    char b[96];
+    snprintf(b, sizeof b, ", its core at %.1f GHz", w.clockSum / w.clocks);
+    std::string s = b;
+    if (w.slowClock > 0) {
+        snprintf(b, sizeof b, " (%.1f at the slowest after a slow frame)", w.slowClock);
+        s += b;
+    }
+    int percent = -1;
+    if (SDL_GetPowerInfo(nullptr, &percent) == SDL_POWERSTATE_ON_BATTERY) {
+        snprintf(b, sizeof b, ", on battery (%d%%)", percent);
+        s += b;
+    }
+    return s;
+}
 
 void perfWindowStart(PerfWindow& w, u64 now) {
     w = PerfWindow{};
@@ -627,12 +695,32 @@ __attribute__((noinline)) void stallTestPause() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 }
 
+// R2_FRAME_TIMES=<file> (tests): a line per presented frame, buffered - seconds, the time since the last one, the game
+// thread's work in it (not idle: what must fit in a retrace), its waits on the renderer and the end of the
+// frame, draws, whether a trigger was held (an item / weapon key), the shaders waiting to compile and compiled so far,
+// and the core's clock in GHz (measured every frame: ~0.1 ms more)
+void frameTimes(u64 now, u32 draws, u64 presentTb) {
+    static FILE* const f = getenv("R2_FRAME_TIMES") ? fopen(getenv("R2_FRAME_TIMES"), "w") : nullptr;
+    if (!f) return;
+    static u64 first = now, last = now, idle = g_idleTb, aurora = g_auroraWaitTb;
+    const auto ms = [](u64 tb) { return double(tb) * 1000.0 / double(kTbClock); };
+    const AuroraStats* st = aurora_get_stats();
+    fprintf(f, "%.4f %.2f %.2f %.2f %.2f %u %d %u %u %.2f\n", double(now - first) / double(kTbClock), ms(now - last),
+            ms(now - last - std::min(now - last, g_idleTb - idle)), ms(g_auroraWaitTb - aurora), ms(presentTb), draws,
+            int(padState(0).triggerL > 30) - int(padState(0).triggerR > 30), st ? st->queuedPipelines : 0,
+            st ? st->createdPipelines : 0, coreGhz());
+    last = now, idle = g_idleTb, aurora = g_auroraWaitTb;
+    static int n = 0;
+    if (++n % 300 == 0) fflush(f);
+}
+
 void diagFramePresented(u32 draws, u64 presentTb) {
 #ifdef __ANDROID__
     if (s_appBackground) return;
     if (!s_menuPaused) androidprof::setPaused(false);  // (the profiler samples from the first frame of play)
 #endif
     const u64 now = tbNow();
+    frameTimes(now, draws, presentTb);
     s_lastPresent.store(now, std::memory_order_relaxed);
     static const double stallTestAt = getenv("R2_STALL_TEST") ? atof(getenv("R2_STALL_TEST")) : 0.0;
     static u64 firstTb = 0;
@@ -653,10 +741,12 @@ void diagFramePresented(u32 draws, u64 presentTb) {
     const u64 interval = now - w.last, period = u64(double(kTbClock) / viRate());
     w.last = now;
     w.frames++;
-    if (interval > period + period / 2) w.slow++;
+    const bool slowFrame = interval > period + period / 2;
+    if (slowFrame) w.slow++;
     w.longest = std::max(w.longest, interval);
     w.draws += draws;
     w.present += presentTb;
+    clockTick(w, now, slowFrame);
 #ifdef __ANDROID__
     w.recordFrame(interval);
     const u64 cpuPrev = w.cpuEnd;
@@ -699,11 +789,11 @@ void perfLog(const PerfWindow& w, u64 now, const char* note) {
     const double acquireMs = shown ? double(acquire - w.acquireAtStart) / 1e6 / double(shown) : 0.0;
     const double presentMs = shown ? double(present - w.presentAtStart) / 1e6 / double(shown) : 0.0;
     logf("perf", "%.0f s%s: %.1f fps at %.0f Hz, %llu frames over %.1f ms, longest %.0f ms, %llu draws/frame, game thread "
-                 "busy %.0f%% (presenting %.1f ms/frame, waiting for the renderer %.1f ms/frame), renderer waiting for "
+                 "busy %.0f%%%s (presenting %.1f ms/frame, waiting for the renderer %.1f ms/frame), renderer waiting for "
                  "the display %.1f ms/present (%s), level %u, %s",
          secs, note, double(w.frames) / secs, viRate(), (unsigned long long)w.slow, 1500.0 / viRate(),
          double(w.longest) * 1000.0 / double(kTbClock), (unsigned long long)(w.draws / std::max<u64>(w.frames, 1)),
-         std::clamp(busy, 0.0, 100.0), double(w.present) * 1000.0 / double(kTbClock) / frames,
+         std::clamp(busy, 0.0, 100.0), clockText(w).c_str(), double(w.present) * 1000.0 / double(kTbClock) / frames,
          double(g_auroraWaitTb - w.auroraWaitAtStart) * 1000.0 / double(kTbClock) / frames, acquireMs + presentMs,
          presentModeName(aurora_get_present_mode()), levelByte(), audio::perfText().c_str());
 #ifdef __ANDROID__

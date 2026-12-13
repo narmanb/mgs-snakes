@@ -194,8 +194,14 @@ void onVi() {
     viUpdateIrq();
     siPollAll();
     cardFlushAll();
+    // R2_TEST_HZ=<hz>,<from retrace> (tests): retraces that fast from there on. The game moves a fixed
+    // step a frame, so it runs as fast as this machine manages: the headroom 60 fps has in a scene.
+    static const char* const testHz = getenv("R2_TEST_HZ");
+    static const u32 testFrom = testHz && strchr(testHz, ',') ? u32(atoi(strchr(testHz, ',') + 1)) : 1;
+    if (testHz && s_viFrames == testFrom) viSetRate(atoi(testHz));
     mods::codesFrame();  // Gecko / Action Replay codes and patches, like Dolphin once per field
     codepatch::retrace();  // game code changed by them: compared, a slice every retrace
+    vmCheckMappings();     // (R2_VM_CHECK)
     gameStateTick();     // [state] lines (hle_game.cpp)
     if (s_discChosen.exchange(false)) startDiscChange();  // (disc 2 chosen in the menu meanwhile)
     ra::frame();         // RetroAchievements: server replies, then this frame's checks (Dolphin: once per field too)
@@ -314,7 +320,9 @@ void onDi() {
 // frames (a write to 0x3F0; the reporter's state, every time, and never at the drive's speed), and
 // the reporter's game hung after the second Raven fight (not reproduced here). Streaming gains
 // nothing from the speed; the waiting is in the loads (stage.dat's and the sound banks' bursts:
-// an area loaded from a save in 0.6 s instead of 3.3). Not by the stage names: they change about 4 s
+// an area loaded from a save in 0.6 s instead of 3.3). A load is hundreds of 32 KB reads, one after the
+// other: the drive's 0.5 ms for each command was a third of that 0.6 s (335 reads into the hangar), so
+// fast ones leave it out. Not by the stage names: they change about 4 s
 // before the game reads the stage (a load from the title), so a rule on them left loads slow.
 // Mods' files map to their names too (the FST read here is the one the mods rewrote).
 static bool fastRead(u64 off) {
@@ -332,7 +340,7 @@ void diStart() {
     switch (cmd) {
     case 0xA8: {
         if ((cmd0 & 0xC0) == 0x40) s_diOp.len = 0x20;  // read disc ID
-        // transfer time: R2_DVD_SPEED=<MB/s>, else the drive's ~3 MB/s or 200 (fast loading)
+        // transfer time: R2_DVD_SPEED=<MB/s>, else the drive's ~3 MB/s or 1000 (fast loading)
         static const double forced = [] {
             const char* v = getenv("R2_DVD_SPEED");
             return v ? atof(v) : 0.0;
@@ -344,7 +352,8 @@ void diStart() {
             told = true;
             logf("dvd", "fast loading: full speed, except cutscenes, movies, music and voices: they stream at the drive's 3 MB/s");
         }
-        const double mbps = forced > 0 ? forced : fast ? 200.0 : 3.0;
+        const double mbps = forced > 0 ? forced : fast ? 1000.0 : 3.0;
+        if (fast && forced <= 0) latencyTb = kTbClock / 50000;  // (20 us: the interrupt still comes after the command's return)
         latencyTb += u64(double(s_diOp.len) * double(kTbClock) / (mbps * 1024.0 * 1024.0));
         latencyTb = u64(double(latencyTb) / s_dvdBoost);
         if (s_dvdLog)
@@ -1525,6 +1534,7 @@ static u16 miRead(u32 off) { return mi[(off & 0xFF) / 2]; }
 static void miWrite(u32 off, u16 v) { mi[(off & 0xFF) / 2] = v; }
 
 u32 ioRead(u32 a, int size) {
+    if (g_pipe - g_pipeBuf >= 32) pipeSync();
     if (a < 0xCC000000u) {
         noteAccess("EFB", a, false, 0);
         return 0;
@@ -1556,6 +1566,7 @@ void ioWrite(u32 a, u32 v, int size) {
         gxFifoWrite(v, size);
         return;
     }
+    if (g_pipe - g_pipeBuf >= 32) pipeSync();
     if (a < 0xCC000000u) {
         noteAccess("EFB", a, true, v);
         return;

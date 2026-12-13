@@ -111,3 +111,12 @@
 # game flag 16 or 128 is set, else the phase - into the radar + 0xA4, and 7F2ED0DC (called only from it)
 # reads the phase too.
 7F2ED5A8 RadarUpdate             # (the radar object r3, every frame in play)
+# The staff roll (stage "ending"): its object (made in 7F0F9538) holds the text's next character at +0x598,
+# the lines' position at +0x5A0, its own clock at +0x5CC (frames) / +0x5D0 (retraces); 7F0F8C24 reads the markup
+7F0F9204 StaffRollUpdate         # (the roll's object r3, every frame): new lines from the text; ends itself when the text is out and no line is left
+7F0121F0 StageNameSet            # (r4 name): the next stage's name into its record (+0x30), from 7F0190E0 (the script's load command)
+# zlib 1.1.3, built into the game module (its version and error strings are in the data): the stage files' packing.
+# inflate 7F2F2210, inflateInit_ 7F2F21E4, inflateReset 7F2F1FEC, inflateEnd 7F2F2064; z_stream is 44 bytes (no allocator
+# fields). Callers: the stage loader 7F0FD158, and 7F197564 / 7F19760C, which count on a call taking all of its input
+7F2F1B98 ZInflateFast            # inflate_fast (bl r3, bd r4, tl r5, td r6, the blocks state r7, z r8): the decoding loop
+7F2F0258 ZAdler32                # adler32 (adler r3, buffer r4, length r5)

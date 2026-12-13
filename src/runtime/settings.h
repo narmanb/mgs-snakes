@@ -116,6 +116,10 @@ struct Settings {
     int crtGamma = 100;
     int fps = 60;  // 60, 90, 120 or 144: the emulated retrace rate
     bool showFps = false;
+    // Speedrun displays (issue #64; menu.cpp, drawn over the game): the game's own play time (the one its
+    // saves and the results screen show) and the controls as the game gets them. 0 off, else a place on
+    // the screen (kOverlayPlaceNames)
+    int gameTime = 0, inputDisplay = 0;
     // The game holds still while the port's menu is open in play (gx_bridge.cpp pauseWhileMenuOpen;
     // issue #27): no time passes for it, as on the console's own pause
     bool pauseInMenu = true;
@@ -164,6 +168,9 @@ struct Settings {
     // shown as the game draws it (a soft gradient toward the screen's edges), or left out
     bool crawlShade = true;
     bool skipLogos = false;      // boot straight to the title screen (past the logos and the intro)
+    // The staff roll at the end ends as it starts (issue #64; hle_StaffRollUpdate): the game goes on to the
+    // scenes after it and the results
+    bool skipCredits = false;
     // The GameCube port the player's controller (and keyboard) is plugged into, 1-4: Psycho Mantis
     // reads the mind of a player on port 1 (the game's own hint: move it to port 2). Not saved: every
     // start is on port 1.
@@ -193,7 +200,7 @@ struct Settings {
     int mantisCard = -1;
     // The saves he counts (the game's own count, the rank's): -1 as played, 0 few (8 or fewer), 1 many
     int mantisSaves = -1;
-    // Disc reads at 200 MB/s instead of the drive's 3 MB/s (Dolphin's "Speed up Disc Transfer
+    // Disc reads at 1 GB/s with no command overhead instead of the drive's 3 MB/s (Dolphin's "Speed up Disc Transfer
     // Rate"): the hangar + Battle of Hoth load read ~50 MiB, ~16 s of it waiting on the drive.
     // Automated runs default to the drive's speed (their input scripts are timed for it).
     bool fastDisc = true;
@@ -301,6 +308,9 @@ const char* resolutionName(Resolution r);
 const char* aspectName(Aspect a);
 const char* buttonPromptsName(ButtonPrompts p);  // as settings.ini writes it
 const char* keyboardLayoutName(int layout);    // as settings.ini writes it (mc_b, mc_a, gamecube)
+// where gameTime / inputDisplay go, as settings.ini writes it (index 0: off)
+inline constexpr const char* kOverlayPlaceNames[] = {"off", "top_right", "top_center", "top_left", "bottom_left", "bottom_center", "bottom_right"};
+inline constexpr int kOverlayPlaceCount = 7;
 const char* lowerWeaponName(int which);        // as settings.ini writes it (off, l3, r3, both)
 const char* gyroModeName(GyroMode m);
 const char* speakersName(Speakers s);  // as settings.ini writes it

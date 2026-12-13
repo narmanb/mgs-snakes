@@ -16,7 +16,8 @@
 // code in guest memory: the mod's version, or the original again after the game's pager reloaded
 // a clean page (the same result as the recompiled code, only slower). Marks stay until the next
 // boot. Calls out of interpreted code go to recompiled functions (or interpreted ones, if those
-// are marked too); returns go back to the recompiled caller.
+// are marked too); returns go back to the recompiled caller. Where a small function was expanded at
+// a call (src/recompiler/flow.cpp), its flag is tested first: marked, it is called after all.
 #include "code_patch.h"
 
 #include <algorithm>

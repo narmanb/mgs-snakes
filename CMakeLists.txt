@@ -108,6 +108,7 @@ set(R2_HOST_RECOMP "" CACHE FILEPATH "a recompiler built for the build machine (
 add_executable(mgsrecomp
     src/recompiler/main.cpp
     src/recompiler/analysis.cpp
+    src/recompiler/flow.cpp
     src/recompiler/emit.cpp
     src/recompiler/ppc.cpp
     src/common/disc_image.cpp)
@@ -153,13 +154,6 @@ else()
     set(_r2_recomp mgsrecomp)
     set(_r2_recomp_dep mgsrecomp)
 endif()
-# Guest registers kept in each translated function's locals (src/recompiler/emit.cpp); OFF keeps
-# them in the Ctx throughout, as before (a comparison when something behaves differently)
-option(R2_REGCACHE "Recompiled functions keep guest registers in locals" ON)
-set(_r2_recomp_args)
-if(NOT R2_REGCACHE)
-    list(APPEND _r2_recomp_args --no-regcache)
-endif()
 file(GLOB R2_CONFIG "${CMAKE_SOURCE_DIR}/config/GGSEA4/*.txt")
 set(R2_REGIONS GGSEA4)
 foreach(_id ${R2_REGIONS_OTHER})
@@ -193,7 +187,7 @@ foreach(_id ${R2_REGIONS})
     add_custom_command(
         OUTPUT ${_src} "${_dir}/funcs.h"
         COMMAND ${_r2_recomp} "${_dol}" "${CMAKE_SOURCE_DIR}/config/${_id}" "${_dir}" --files ${R2_GEN_FILES} --region ${_id}
-                --hooks "${CMAKE_SOURCE_DIR}/config/GGSEA4/hooks.txt" ${_r2_recomp_args}
+                --hooks "${CMAKE_SOURCE_DIR}/config/GGSEA4/hooks.txt"
         DEPENDS ${_r2_recomp_dep} "${_dol}" ${_deps}
         COMMENT "Recompiling the game (${_id})"
         VERBATIM)
@@ -219,9 +213,12 @@ set_target_properties(r2game PROPERTIES JOB_POOL_COMPILE r2gen)
 target_compile_definitions(r2game PRIVATE ${R2_DEFS})
 target_include_directories(r2game PUBLIC src/runtime "${GEN_DIR}")
 if(MSVC)
-    # clang-cl: generated code is huge and full of labels
+    # clang-cl: generated code is huge and full of labels. Its debug information holds function names
+    # and line numbers only (all the stall and crash reports read), lines of inlined helpers counted
+    # to the generated line that uses them: with everything the PDB in the download grew by ~150 MB
+    # a release of the game, now by ~10.
     target_compile_options(r2game PRIVATE /O2 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
-        -fno-strict-aliasing /GS-)
+        -fno-strict-aliasing /GS- /clang:-gline-tables-only /clang:-gno-inline-line-tables)
 elseif(ANDROID OR APPLE)
     # Android and macOS (AArch64, position-independent): no stack protector either (as below)
     target_compile_options(r2game PRIVATE -O2 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
@@ -260,6 +257,25 @@ target_compile_options(r2game PRIVATE ${_r2_arch} ${_r2_fp})
 if(ANDROID)
     target_compile_options(r2game PRIVATE ${_r2_android_opts})
 endif()
+# (square roots inline, not through the C library for errno's sake)
+if(MSVC)
+    target_compile_options(r2game PRIVATE /clang:-fno-math-errno)
+else()
+    target_compile_options(r2game PRIVATE -fno-math-errno)
+endif()
+# Guest memory mapped directly on Linux x86-64 (src/runtime/ctx.h R2_FASTMEM, vm.cpp); OFF: the
+# software TLB of the other platforms there too (R2_RWATCH needs it).
+option(R2_FASTMEM "Linux x86-64: map the game's virtual memory directly" ON)
+# R2_WATCH / R2_WATCH_VALUE in the recompiled code: a check at every store, so only in builds for it
+option(R2_DEBUG_STORES "recompiled code reports its stores to R2_WATCH" OFF)
+set(_r2_mem_defs "")
+if(NOT R2_FASTMEM)
+    list(APPEND _r2_mem_defs R2_NO_FASTMEM=1)
+endif()
+if(R2_DEBUG_STORES)
+    list(APPEND _r2_mem_defs R2_STORE_WATCH=1)
+endif()
+target_compile_definitions(r2game PUBLIC ${_r2_mem_defs})
 
 # --- rcheevos (RetroAchievements client): extern/rcheevos, MIT ------------------------------
 file(GLOB R2_RCHEEVOS_SOURCES
@@ -294,6 +310,7 @@ set(R2_RUNTIME_SOURCES
     src/runtime/log_writer.cpp
     src/runtime/sysinfo.cpp
     src/runtime/hle_os.cpp
+    src/runtime/hle_zlib.cpp
     src/runtime/hw/hw.cpp
     src/runtime/hw/gx_fifo.cpp
     src/runtime/gfx/gx_bridge.cpp
@@ -449,7 +466,10 @@ elseif(ANDROID)
     # for devices with 16 KiB pages. The C++ runtime is linked in (ANDROID_STL=c++_static).
     target_compile_options(mgs_snakes PRIVATE -fno-strict-aliasing -fno-stack-protector)
     target_compile_options(mgs_snakes PRIVATE ${_r2_android_opts})
-    target_link_options(mgs_snakes PRIVATE -Wl,-z,max-page-size=16384 -Wl,--no-undefined)
+    # -Bsymbolic: the program's calls to its own functions go straight there. Without it a shared
+    # library calls each one through a stub that loads its address (another library could replace it) -
+    # 42,000 game functions, in 380 MB of code where the stubs themselves are out of a branch's reach.
+    target_link_options(mgs_snakes PRIVATE -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-Bsymbolic)
     if(_r2_android_tuning STREQUAL "a77-thinlto")
         target_link_options(mgs_snakes PRIVATE -flto=thin)
     endif()

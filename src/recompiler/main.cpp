@@ -21,17 +21,15 @@
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: mgsrecomp <main.dol> <config dir> <out dir> [--files N] [--no-regcache] [--region <ID>] [--hooks <file>]\n");
+        fprintf(stderr, "usage: mgsrecomp <main.dol> <config dir> <out dir> [--files N] [--region <ID>] [--hooks <file>]\n");
         return 2;
     }
     int files = 48;
-    bool regCache = true;
     std::string region = "GGSEA4", hooksPath;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--files") && i + 1 < argc) files = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--region") && i + 1 < argc) region = argv[++i];
         else if (!strcmp(argv[i], "--hooks") && i + 1 < argc) hooksPath = argv[++i];
-        else if (!strcmp(argv[i], "--no-regcache")) regCache = false;  // guest registers in Ctx throughout (emit.cpp)
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -43,6 +41,7 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.region = region;
     if (!cfg.load(argv[2], hooksPath)) return 1;
+    for (auto& n : cfg.notes) printf("  note: %s\n", n.c_str());
     for (uint32_t at : cfg.embedded) {
         if (!img.addEmbedded(at)) {
             fprintf(stderr, "no embedded image at %08X\n", at);
@@ -60,10 +59,25 @@ int main(int argc, char** argv) {
         printf("  %-4s %08X-%08X %s\n", s.name.c_str(), s.addr, s.end(), s.text ? "text" : "data");
     Analysis an(img, cfg);
     an.run();
+    for (auto& [e, f] : an.funcs)
+        if (!f.lrTargets.empty()) {
+            fprintf(stderr, "%08X puts one of its own addresses in LR and branches away: not supported by the register analysis\n", e);
+            return 1;
+        }
+    // The register analysis sees jump tables and false entries the first pass cannot
+    {
+        NodeText text;
+        for (int round = 0; round < 12; round++) {
+            flow::Program p(img, an, cfg, text);
+            std::set<uint32_t> inside;
+            std::map<uint32_t, uint32_t> bases;
+            p.check(inside, bases);
+            if (!an.refine(bases, inside)) break;
+        }
+    }
 
     std::filesystem::create_directories(argv[3]);
     Emitter em(img, an, cfg);
-    em.setRegCache(regCache);
     if (!em.write(argv[3], files)) return 1;
 
     size_t insns = 0, tables = 0;
@@ -81,6 +95,7 @@ int main(int argc, char** argv) {
             lst << "\n";
         }
         for (auto& n : an.notes) lst << "# " << n << "\n";
+        for (auto& n : em.program().notes) lst << "# " << n << "\n";
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("mgsrecomp: %zu functions, %zu instructions (with overlap), %zu jump tables, %zu notes, %.1fs\n",

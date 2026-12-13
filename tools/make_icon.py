@@ -4,6 +4,10 @@
 #   -> res/mgs_snakes.png (512: the AppImage's, scaled to 256), res/mgs_snakes.ico (16-256: the exe's;
 #      32 px and less without the radar and with thicker snakes), and every size on a dark and a
 #      light strip when a preview file is given (keep it out of the repository).
+# usage: python tools/make_icon.py --android android/res [preview.png]
+#   -> Android's adaptive icon (its launcher cuts the shape): mipmap-<density>/ic_launcher_background,
+#      _foreground and _monochrome.png (108 dp, the middle 72 visible; the last for themed icons);
+#      mipmap-anydpi-v26/ic_launcher.xml names them. The preview: cut to a circle and a squircle.
 import math
 import sys
 from pathlib import Path
@@ -24,8 +28,17 @@ def rounded_mask(size, radius):
     return m
 
 
-def background(detail):
-    """dark green-black square with a radar scope (rings, cross, sweep, blips)"""
+def background(detail, pad=0):
+    """dark green-black square with a radar scope (rings, cross, sweep, blips); pad: that much more
+    of the plain ground on every side (the adaptive icon's bleed)"""
+    if pad:
+        yy, xx = np.mgrid[0:S + 2 * pad, 0:S + 2 * pad].astype(np.float32) - pad
+        r = np.hypot(xx - S * 0.5, yy - S * 0.5) / (S * 0.5)
+        t = np.clip(r / 1.25, 0, 1)[..., None]
+        out = np.array([14, 40, 28], np.float32) * (1 - t) + np.array([5, 12, 9], np.float32) * t
+        out = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
+        out.paste(background(detail), (pad, pad))
+        return out
     yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
     cx, cy = S * 0.5, S * 0.5
     r = np.hypot(xx - cx, yy - cy) / (S * 0.5)
@@ -189,8 +202,8 @@ def snakes(detail):
     return zr
 
 
-def compose(detail):
-    bg = background(detail).convert("RGBA")
+def snake_layers(detail):
+    """the snakes, and the soft phosphor glow under them"""
     zr = snakes(detail)
     col = np.clip(zr.col, 0, 255).astype(np.uint8)
     a = (zr.z > -1e8).astype(np.uint8) * 255
@@ -198,8 +211,49 @@ def compose(detail):
     # a soft phosphor glow under the snakes
     glow = Image.fromarray(np.dstack([np.full((S, S), 60, np.uint8), np.full((S, S), 255, np.uint8),
                                       np.full((S, S), 150, np.uint8), (a * 0.55).astype(np.uint8)]), "RGBA")
-    glow = glow.filter(ImageFilter.GaussianBlur(S * 0.03))
-    out = Image.alpha_composite(bg, glow)
+    return zr, fg, glow.filter(ImageFilter.GaussianBlur(S * 0.03))
+
+
+def android(res, preview):
+    # 108 dp with the middle 72 visible at most: the whole scope there, the ground around it
+    pad = S // 4
+    full = S + 2 * pad
+    bg = background(True, pad).convert("RGBA")
+    zr, snake, glow = snake_layers(True)
+    fg = Image.new("RGBA", (full, full), (0, 0, 0, 0))
+    fg.paste(Image.alpha_composite(glow, snake), (pad, pad))
+    # themed icons: the launcher paints the shape in one color - the snakes without their outlines,
+    # so the strands still read as two
+    lit = (zr.z > -1e8) & (zr.col.max(axis=2) > 40)
+    mono = np.zeros((full, full, 4), np.uint8)
+    mono[pad:pad + S, pad:pad + S, :3] = 255
+    mono[pad:pad + S, pad:pad + S, 3] = lit.astype(np.uint8) * 255
+    mono = Image.fromarray(mono, "RGBA")
+    for density, px in (("mdpi", 108), ("hdpi", 162), ("xhdpi", 216), ("xxhdpi", 324), ("xxxhdpi", 432)):
+        d = Path(res) / ("mipmap-" + density)
+        d.mkdir(parents=True, exist_ok=True)
+        bg.convert("RGB").resize((px, px), Image.LANCZOS).save(d / "ic_launcher_background.png", optimize=True)
+        fg.resize((px, px), Image.LANCZOS).save(d / "ic_launcher_foreground.png", optimize=True)
+        mono.resize((px, px), Image.LANCZOS).save(d / "ic_launcher_monochrome.png", optimize=True)
+    print("wrote the adaptive icon's layers under", res)
+    if preview:
+        icon = Image.alpha_composite(bg, fg).crop((pad, pad, pad + S, pad + S))  # (what shows: 72 dp)
+        sheet = Image.new("RGBA", (3 * 280, 280), (225, 228, 235, 255))
+        for i, radius in enumerate((S // 2, int(S * 0.30))):
+            cut = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+            cut.paste(icon, (0, 0), rounded_mask(S, radius))
+            sheet.alpha_composite(cut.resize((240, 240), Image.LANCZOS), (20 + i * 280, 20))
+        themed = Image.new("RGBA", (S, S), (28, 66, 50, 255))
+        themed.paste((170, 240, 200, 255), (0, 0), mono.crop((pad, pad, pad + S, pad + S)).getchannel("A"))
+        cut = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        cut.paste(themed, (0, 0), rounded_mask(S, S // 2))
+        sheet.alpha_composite(cut.resize((240, 240), Image.LANCZOS), (20 + 2 * 280, 20))
+        sheet.save(preview)
+
+
+def compose(detail):
+    _, fg, glow = snake_layers(detail)
+    out = Image.alpha_composite(background(detail).convert("RGBA"), glow)
     out = Image.alpha_composite(out, fg)
     # rounded square with a thin bright rim
     radius = int(S * 0.19)
@@ -214,6 +268,8 @@ def compose(detail):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--android":
+        return android(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
     outdir = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     outdir.mkdir(parents=True, exist_ok=True)
     big = compose(True)

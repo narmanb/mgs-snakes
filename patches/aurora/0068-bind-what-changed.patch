@@ -1,0 +1,137 @@
+Draws bind only what changed since the draw before them
+
+Every GX draw set its texture bind group, the index buffer and the blend constant again, and
+looked its pipeline up under a lock. Each call costs Dawn a command to encode and to replay,
+a bind group of textures also a lock, a lookup and the usage tracking of each texture. The
+render worker now remembers what the pass has bound; the index buffer is bound once, whole,
+and draws start at their first index. The texture cache's two locked exchanges per lookup
+(pending invalidations, hardly ever any) became plain reads.
+
+The Cargo Dock on a Steam Deck (8,600 GX draws a frame, 60 fps): the render worker 16% -> 13% of a
+core. (Red Two's patch 0043.)
+
+diff --git a/lib/gfx/clear.cpp b/lib/gfx/clear.cpp
+index 8b224f7..3aa9614 100644
+--- a/lib/gfx/clear.cpp
++++ b/lib/gfx/clear.cpp
+@@ -144,6 +144,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgp
+   }
+ 
+   pass.SetBlendConstant(&data.color);
++  g_passBindings.blendAlphaKnown = false;
+   pass.SetViewport(0.f, 0.f, static_cast<float>(targetSize.width), static_cast<float>(targetSize.height), data.depth,
+                    data.depth);
+   pass.SetScissorRect(data.rect.x, data.rect.y, data.rect.width, data.rect.height);
+diff --git a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+index 99365a3..222430f 100644
+--- a/lib/gfx/encoding.cpp
++++ b/lib/gfx/encoding.cpp
+@@ -107,6 +107,7 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
+ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
+   ZoneScoped;
+   g_currentPipeline = nullptr;
++  g_passBindings = {};
+ #ifdef AURORA_GFX_DEBUG_GROUPS
+   std::vector<std::string> lastDebugGroupStack;
+ #endif
+@@ -160,6 +161,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
+     case CommandType::CustomDraw: {
+       render_custom_draw(cmd.data.customDraw, pass, passInfo);
+       g_currentPipeline = nullptr;
++      g_passBindings = {};
+       pass.SetBindGroup(0, resources().staticBindGroup);
+       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+       if (hasViewport) {
+diff --git a/lib/gfx/encoding.hpp b/lib/gfx/encoding.hpp
+index 1920bc8..c0c0721 100644
+--- a/lib/gfx/encoding.hpp
++++ b/lib/gfx/encoding.hpp
+@@ -7,6 +7,19 @@ namespace aurora::gfx {
+ bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass);
+ void bind_pipeline(const wgpu::RenderPipeline& pipeline, const wgpu::RenderPassEncoder& pass);
+ 
++// What the GX draws of a render pass have bound so far (render worker only): a draw sets again
++// only what differs from the one before it. Each call costs Dawn a command, and a bind group of
++// textures also a lock, a lookup and its usage tracking.
++struct PassBindings {
++  BindGroupRef textureBindGroup = 0;
++  bool indexBuffer = false;
++  bool blendAlphaKnown = false;
++  uint32_t blendAlpha = 0;
++  PipelineRef pipelineRef = 0;
++  CompiledPipeline pipeline;
++};
++inline PassBindings g_passBindings;
++
+ namespace detail {
+ void encode_op(wgpu::CommandEncoder& encoder, FramePacket& frame, const FrameOp& op);
+ }
+diff --git a/lib/gx/pipeline.cpp b/lib/gx/pipeline.cpp
+index 4aebed8..e9b0337 100644
+--- a/lib/gx/pipeline.cpp
++++ b/lib/gx/pipeline.cpp
+@@ -62,28 +62,40 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
+ }
+ 
+ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
+-  gfx::CompiledPipeline pipeline;
+-  if (!gfx::get_pipeline(data.pipeline, pipeline)) {
+-    std::atomic_ref{gfx::detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
+-    return;
++  auto& bound = gfx::g_passBindings;
++  if (bound.pipelineRef != data.pipeline || !bound.pipeline.main) {
++    bound.pipelineRef = data.pipeline;
++    if (!gfx::get_pipeline(data.pipeline, bound.pipeline)) {
++      bound.pipelineRef = 0;
++      std::atomic_ref{gfx::detail::resources().stats.skippedDraws}.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
+   }
++  const auto& pipeline = bound.pipeline;
+   const auto& resources = gfx::detail::resources();
+   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+   const std::array offsets{data.uniformRange.offset};
+   pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
+-  if (data.bindGroups.textureBindGroup) {
++  if (data.bindGroups.textureBindGroup && data.bindGroups.textureBindGroup != bound.textureBindGroup) {
+     pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
++    bound.textureBindGroup = data.bindGroups.textureBindGroup;
++  }
++  if (data.indexCount != 0 && !bound.indexBuffer) {
++    // (the whole buffer once; draws start at their first index)
++    pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, 0, WGPU_WHOLE_SIZE);
++    bound.indexBuffer = true;
+   }
+-  pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
+-  if (data.dstAlpha != UINT32_MAX) {
++  if (data.dstAlpha != UINT32_MAX && !(bound.blendAlphaKnown && bound.blendAlpha == data.dstAlpha)) {
+     const wgpu::Color color{0.f, 0.f, 0.f, data.dstAlpha / 255.f};
+     pass.SetBlendConstant(&color);
++    bound.blendAlphaKnown = true;
++    bound.blendAlpha = data.dstAlpha;
+   }
+   const auto draw = [&] {
+     if (data.indexCount == 0) {
+       pass.Draw(data.vtxCount, data.instanceCount);
+     } else {
+-      pass.DrawIndexed(data.indexCount, data.instanceCount);
++      pass.DrawIndexed(data.indexCount, data.instanceCount, data.idxRange.offset / sizeof(uint16_t));
+     }
+   };
+   if (pipeline.prepass) {
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index a6cff84..4565051 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -147,6 +147,11 @@ void do_clear_static_texture_cache() noexcept {
+ }
+ 
+ void apply_pending_invalidations() noexcept {
++  // (asked several times a draw, and almost never anything to do: no locked exchanges then)
++  if (s_bindGeneration != 0 && s_pendingCacheClears.load(std::memory_order_relaxed) == 0 &&
++      s_pendingInvalidations.load(std::memory_order_relaxed) == 0) {
++    return;
++  }
+   const uint64_t pendingCacheClears = s_pendingCacheClears.exchange(0, std::memory_order_acq_rel);
+   const uint64_t pendingInvalidations = s_pendingInvalidations.exchange(0, std::memory_order_acq_rel);
+   if (pendingCacheClears != 0) {

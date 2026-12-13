@@ -74,6 +74,29 @@
       "defaults": { "skip_logos": "0" }
     },
     {
+      "id": "skip_credits", "label": "Skip credits", "group": "Game",
+      "help": "The staff roll at the end of the game is skipped: the game goes straight on to the scenes after it and the results.",
+      "choices": [
+        { "label": "Off", "set": { "skip_credits": "0" } },
+        { "label": "On", "set": { "skip_credits": "1" } }
+      ],
+      "defaults": { "skip_credits": "0" }
+    },
+    {
+      "id": "show_game_time", "label": "In-game time", "group": "Game",
+      "help": "The game's own play time over the game, the one its saves and the results screen show.",
+      "choices": [
+        { "label": "Off", "set": { "show_game_time": "off" } },
+        { "label": "Top right", "set": { "show_game_time": "top_right" } },
+        { "label": "Top center", "set": { "show_game_time": "top_center" } },
+        { "label": "Top left", "set": { "show_game_time": "top_left" } },
+        { "label": "Bottom left", "set": { "show_game_time": "bottom_left" } },
+        { "label": "Bottom center", "set": { "show_game_time": "bottom_center" } },
+        { "label": "Bottom right", "set": { "show_game_time": "bottom_right" } }
+      ],
+      "defaults": { "show_game_time": "off" }
+    },
+    {
       "id": "fast_disc", "label": "Fast loading", "group": "Game",
       "help": "Disc reads at SSD speed instead of the GameCube drive's 3 MB/s: areas load sooner. Cutscenes, music and voices still stream at the drive's speed.",
       "choices": [
@@ -358,6 +381,20 @@
         { "label": "GameCube", "set": { "button_layout": "gamecube" } }
       ],
       "defaults": { "button_layout": "mgs2" }
+    },
+    {
+      "id": "show_input", "label": "Input display", "group": "Controls",
+      "help": "The controls drawn over the game as it gets them, on a GameCube controller.",
+      "choices": [
+        { "label": "Off", "set": { "show_input": "off" } },
+        { "label": "Top right", "set": { "show_input": "top_right" } },
+        { "label": "Top center", "set": { "show_input": "top_center" } },
+        { "label": "Top left", "set": { "show_input": "top_left" } },
+        { "label": "Bottom left", "set": { "show_input": "bottom_left" } },
+        { "label": "Bottom center", "set": { "show_input": "bottom_center" } },
+        { "label": "Bottom right", "set": { "show_input": "bottom_right" } }
+      ],
+      "defaults": { "show_input": "off" }
     },
     {
       "id": "lower_weapon", "label": "Lower weapon", "group": "Controls",

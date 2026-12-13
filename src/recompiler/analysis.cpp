@@ -62,6 +62,11 @@ bool Config::load(const std::string& dir, const std::string& hooksPath) {
         for (auto& l : lines) {
             if (l.size() < 2) continue;
             uint32_t a;
+            if (l[0] == "restores") {  // (only makes the code faster: a release without the name goes without)
+                if (resolve(l[1], a)) restores.insert(a);
+                else notes.push_back("restores " + l[1] + ": no such symbol in " + region);
+                continue;
+            }
             if (!resolve(l[1], a)) {
                 fprintf(stderr, "hooks.txt: unknown symbol %s\n", l[1].c_str());
                 return false;
@@ -71,6 +76,8 @@ bool Config::load(const std::string& dir, const std::string& hooksPath) {
             else if (l[0] == "entry") extraEntries.insert(a);
             else if (l[0] == "noentry") notEntries.insert(a);
             else if (l[0] == "idle") idleLoops.insert(a);
+            else if (l[0] == "nopoll") noPollLoops.insert(a);
+            else if (l[0] == "noinline") noInline.insert(a);
             else {
                 fprintf(stderr, "hooks.txt: unknown kind %s\n", l[0].c_str());
                 return false;
@@ -160,7 +167,13 @@ bool Analysis::findJumpTable(uint32_t bctr, JumpTable& jt) const {
     int idxReg = -1;
     if (findBase(ra, table)) idxReg = rb;
     else if (findBase(rb, table)) idxReg = ra;
-    else return false;
+    else if (auto it = tableBases_.find(lwzxPc); it != tableBases_.end()) {
+        // (which of the two is the index shows in the shift that scales it)
+        table = it->second;
+        idxReg = rb;
+        for (uint32_t p = lwzxPc - 4; p >= lwzxPc - 32; p -= 4)
+            if (op(img_.word(p)) == 21 && int(rA(img_.word(p))) == ra) idxReg = ra;
+    } else return false;
     // The scaled index usually comes from slwi idx, rI, 2 (rlwinm idx, rI, 2, 0, 29).
     int rawIdx = idxReg;
     {
@@ -190,8 +203,12 @@ bool Analysis::findJumpTable(uint32_t bctr, JumpTable& jt) const {
         uint32_t p = lwzxPc;
         for (int i = 0; i < 8 && count < 0; i++) {
             p -= 4;
-            const uint32_t w = img_.word(p), n = img_.word(p + 4);
-            if (op(w) == 10 && op(n) == 16 && BO(n) == 12 && BI(n) == crfD(w) * 4 + 1) count = int(uimm(w)) + 1;
+            const uint32_t w = img_.word(p);
+            if (op(w) != 10) continue;
+            for (uint32_t q = p + 4; q <= p + 12 && q < lwzxPc; q += 4) {  // (an instruction or two may stand between)
+                const uint32_t n = img_.word(q);
+                if (op(n) == 16 && BO(n) == 12 && BI(n) == crfD(w) * 4 + 1) count = int(uimm(w)) + 1;
+            }
         }
     }
     jt.table = table;
@@ -513,4 +530,41 @@ void Analysis::run() {
                          jt.targets.size());
                 notes.push_back(buf);
             }
+}
+
+std::set<uint32_t> Analysis::calledEntries() const {
+    std::set<uint32_t> s{img_.entry};
+    s.insert(img_.moreEntries.begin(), img_.moreEntries.end());  // (a module's prolog, epilog, unresolved)
+    s.insert(cfg_.extraEntries.begin(), cfg_.extraEntries.end());
+    for (auto& [e, f] : funcs)
+        for (uint32_t a : f.insns) {
+            const uint32_t w = img_.word(a);
+            if (flowOf(w) == Flow::Call) s.insert(op(w) == 18 ? bTarget(w, a) : bcTarget(w, a));
+        }
+    return s;
+}
+
+bool Analysis::refine(const std::map<uint32_t, uint32_t>& bases, const std::set<uint32_t>& drop) {
+    const size_t n0 = tableBases_.size(), e0 = entries.size();
+    tableBases_.insert(bases.begin(), bases.end());
+    const std::set<uint32_t> called = calledEntries();
+    for (uint32_t e : drop)
+        if (!called.count(e)) entries.erase(e);
+    if (tableBases_.size() == n0 && entries.size() == e0) return false;
+    for (bool changed = true; changed;) {
+        changed = false;
+        funcs.clear();
+        for (uint32_t e : entries) {
+            Function f;
+            if (walk(e, &f, nullptr, false)) funcs[e] = std::move(f);
+        }
+        for (auto& [e, f] : funcs)
+            for (auto& [pc, jt] : f.tables)
+                for (uint32_t t : jt.targets)
+                    if (!called.count(t) && entries.erase(t)) changed = true;
+    }
+    char b[160];
+    snprintf(b, sizeof b, "refined: %zu more jump tables, %zu entries inside functions dropped", tableBases_.size() - n0, e0 - entries.size());
+    notes.push_back(b);
+    return true;
 }

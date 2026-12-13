@@ -1,5 +1,6 @@
 #pragma once
 #include "../ctx.h"
+#include "gx_cmd.h"
 
 namespace rt {
 
@@ -16,8 +17,9 @@ struct GxStats {
     u64 bytes = 0, draws = 0, vertices = 0, bp = 0, xf = 0, cp = 0, dl = 0, unknown = 0;
 };
 GxStats& gxStats();
-// Receives every complete GX command (raw bytes, big-endian), e.g. for a renderer.
-using GxSink = void (*)(const u8* cmd, u32 len);
+// Receives the complete GX commands (raw bytes, big-endian) for a renderer, one or more at a time;
+// the ones the CPU waits on (gxSyncReg) alone.
+using GxSink = void (*)(const u8* cmds, u32 len);
 void gxSetSink(GxSink sink);
 // Points where the renderer must have caught up with the commands sent so far (gx_bridge.cpp
 // translates them on a thread of its own): cause 0 the end of a run of commands (only hands them

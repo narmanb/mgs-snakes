@@ -123,7 +123,9 @@ void bootSkipTick() {
         return;
     }
     const std::string a = stageName("StageSlotA"), b = stageName("StageSlotB");
-    const bool boot = a.empty() || a == "init" || a == "n_title";
+    // (a retrace can fall inside the game's copy of the name, which goes byte by byte: the start of
+    // "n_title" is the title on its way, not another stage)
+    const bool boot = a.empty() || a == "init" || !std::string("n_title").compare(0, a.size(), a);
     const u32 n = now - since;
     switch (s_boot) {
     case BootSkip::Logos:
@@ -337,6 +339,16 @@ u32 statusRecord() {
     return isMem1(ammo) && ammo >= 0x80000000u + recOff(kAmmoInRecord) ? ammo - recOff(kAmmoInRecord) : 0;
 }
 
+// The game's own play time (issue #64): the status record's counter, 60 a second - the European
+// release counts 50 (its save screen divides by that, then by 60 and 3600; USA and Japan by 60).
+// The saves and the results screen show it, and it stands still where the game does not count
+// (loads). It also runs on the title screen and in the intro, until a game starts: none there.
+bool s_runOn = false;  // a stage of a run (gameStateTick): not the boot, the title or the intro
+int gamePlaySeconds() {
+    const u32 rec = s_runOn ? statusRecord() : 0;
+    return rec ? int(rd32(rec + recOff(kGameTime)) / (regionId()[3] == 'P' ? 50u : 60u)) : -1;
+}
+
 void cheatsTick() {
     const settings::Settings& s = settings::get();
     const bool sceneLife = s.passTorture && s_inScene;  // (outside play: only the torture cheat's life)
@@ -523,6 +535,54 @@ void hle_RadarUpdate(Ctx& c) {
     if (rd16s(rec + recOff(kAlertPhase)) == 0) wr16(rec + recOff(kAlertPhase), u16(phase));
 }
 
+// --- Skip credits (issue #64) -----------------------------------------------------------------------
+// The staff roll (stage "ending", after the closing messages) is an object of its own that reads a
+// text with markup ("&c" centered, "&l" a second column, "&s<n>" ..., "&e" its end), makes a line
+// whenever the last one has scrolled up far enough, and ends itself when the text is out and no
+// line is left; the stage's script then goes on to the film, the last call and the results. Start
+// does nothing there. With the setting the text pointer goes to the text's end before the update:
+// the roll finds nothing to show and tells the script so, as always. The script then gives the last
+// line 13 s to scroll off the screen - of black, here - before it starts the film: the first 11 run
+// flat out, like the logos. Not all of them: the film must find the disc at its own speed (read
+// faster, its first frames crashed the game: issue #10).
+constexpr u32 kRollText = 0x598;  // (the object's) -> the next character of the text
+constexpr int kRollFastSecs = 11;
+int s_rollFast = 0;  // retraces of it left
+void rollSkipTick() {  // every retrace
+    if (s_rollFast <= 0 || --s_rollFast > 0) return;
+    s_hide = s_fast = s_mute = false;
+    bootApply();
+    logf("skip", "credits skipped: the scenes after them");
+}
+void hle_StaffRollUpdate(Ctx& c) {
+    static const GuestFn orig = lookupOrig(gameSym("StaffRollUpdate"));
+    if (!orig) fatal("hle_StaffRollUpdate: StaffRollUpdate is not hooked at its symbols.txt address");
+    const u32 obj = c.r[3];
+    static u32 s_rollObj = 0, s_rollAt = 0;
+    const bool fresh = obj != s_rollObj || viRetraceCount() - s_rollAt > 120;
+    s_rollObj = obj;
+    s_rollAt = viRetraceCount();
+    if (fresh) logf("game", "the staff roll starts%s", settings::get().skipCredits ? ": skipped (Skip credits)" : "");
+    if (settings::get().skipCredits && isMem1(obj) && isMem1(obj + kRollText)) {
+        const u32 text = rd32(obj + kRollText);
+        // (the whole text is ~16 KB; its end is "&s3&e", the byte after it 0)
+        for (u32 at = text; isMem1(text) && isMem1(at + 2) && at - text < 0x8000; at++) {
+            const u32 ch = rd8(at);
+            if (!ch) break;
+            if (ch != '&' || rd8(at + 1) != 'e') continue;
+            if (at == text) break;
+            wr32(obj + kRollText, at);
+            if (s_rollFast == 0 && (s_boot == BootSkip::Done || s_boot == BootSkip::Unset)) {
+                s_rollFast = kRollFastSecs * (settings::palTiming() ? 50 : 60);
+                s_hide = s_fast = s_mute = true;
+                bootApply();
+            }
+            break;
+        }
+    }
+    orig(c);
+}
+
 // --- raw mouse look (issue #5) --------------------------------------------------------------------
 // input.cpp kbmApply, setting mouse_raw: the mouse's turn, in the game's view units (4096 a turn;
 // right lowers the yaw and up lowers the pitch, as the stick does), put straight into the
@@ -674,6 +734,7 @@ void gameStateTick() {
     static std::string last;
     static u32 n = 0;
     bootSkipTick();
+    rollSkipTick();
     cheatsTick();
     {  // gyro aiming and Invert Y: in first-person view only (firstPersonAim, below)
         static bool was = false;
@@ -700,6 +761,7 @@ void gameStateTick() {
         s_inPlay = !strcmp(kind, "in play");
         s_inScene = !strcmp(kind, "cutscene");
         s_inTitle = !strcmp(kind, "title and menus");
+        s_runOn = !cur.empty() && cur != "init" && cur != "demo50a" && !s_inTitle;
         gfx::setHudAnchoring(settings::get().hudEdges && (s_inPlay || !strcmp(kind, "cutscene")));
         // Discord Rich Presence: the area in play (RetroAchievements' name for stages the port has
         // none for), the codec, cutscenes, the title
@@ -760,6 +822,7 @@ void hle_XfbToTexture(Ctx& c) {
     const u32 w = rmode ? rd16(rmode + 4) : 0, xfbHeight = rmode ? rd16(rmode + 8) : 0;
     const bool black = rd32(gameSym("XfbToTextureBlack")) != 0;
     const u32 dest = c.r[4], textureHeight = rmode ? rd16(rmode + 6) : 0;
+    pipeSync();  // (what the game has drawn so far reaches the renderer first)
     if (!black) gfx::readXfbToRam(c.r[3], w, xfbHeight);
     orig(c);  // Convert YUYV to tiled RGB565 in guest RAM.
     gfx::codecSnapshotWritten(dest, w, textureHeight, black);

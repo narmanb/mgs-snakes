@@ -22,7 +22,8 @@ struct Function {
     std::set<uint32_t> tailEntries;         // fallthrough/branch into another entry: call + return
     // Code addresses the function loads into LR itself (lis/addi + mtlr) before branching away:
     // the blr that ends the branch target "returns" into this function (hand-written assembly).
-    // Labels in the body; every return checks LR.
+    // Labels in the body. No release of this game has any; the register analysis (flow.cpp) does not
+    // know them, and main.cpp stops when one turns up.
     std::set<uint32_t> lrTargets;
 };
 
@@ -33,6 +34,10 @@ struct Config {
     std::set<uint32_t> extraEntries;         // entries the analysis cannot see
     std::set<uint32_t> notEntries;           // false positives to drop
     std::set<uint32_t> idleLoops;            // spin-wait loop heads: block until an event is due
+    std::set<uint32_t> noPollLoops;          // loop heads whose back-edges take no interrupts
+    std::set<uint32_t> restores;             // leave their callers' callee-saved registers alone, whatever it looks like
+    std::set<uint32_t> noInline;             // never expanded at their calls (the runtime flags them)
+    std::vector<std::string> notes;
     std::vector<uint32_t> embedded;          // layout.txt "embedded <addr>": DOL images inside the DOL
     // layout.txt "rel <disc path> <module addr> <bss addr>": a module linked ahead of time
     struct Rel {
@@ -51,6 +56,11 @@ class Analysis {
 public:
     Analysis(const Image& img, const Config& cfg) : img_(img), cfg_(cfg) {}
     void run();
+    // What the register analysis (flow.cpp) found out about the first result: the tables whose
+    // base a register or a stack slot held (the lwzx that reads one -> its address), and entries
+    // that are no functions but places inside one. Bodies are built again. False: nothing new.
+    bool refine(const std::map<uint32_t, uint32_t>& bases, const std::set<uint32_t>& drop);
+    std::set<uint32_t> calledEntries() const;  // targets of bl, and the entries known from outside
 
     std::set<uint32_t> entries;
     std::map<uint32_t, Function> funcs;
@@ -68,4 +78,5 @@ private:
 
     const Image& img_;
     const Config& cfg_;
+    std::map<uint32_t, uint32_t> tableBases_;
 };

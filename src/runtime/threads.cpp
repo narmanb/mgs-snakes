@@ -499,8 +499,9 @@ void deliverException(Ctx& c, u32 exc, u32 pc) { deliverExceptionTo(c, exc, pc, 
 // handler != 0: the exception goes to that guest function as handler(context, arg) instead of
 // the OS exception table's handler(exc, context) - the SDK VM library's DSI vector stub saves
 // the registers into OSCurrentContext the same way and calls its fault handler with (context,
-// DAR) (vm.cpp). Either handler ends in OSLoadContext, which resumes the access here.
-void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg) {
+// DAR) (vm.cpp). Either handler ends in OSLoadContext, which resumes the access here. sp: the
+// handler's stack, where the interrupted code's may not be known (a page fault in recompiled code).
+void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg, u32 sp) {
     u32 ctx = rd32(0x800000D4);  // OSCurrentContext
     if (!ctx) {
         // Rebel Strike took an external interrupt with OSCurrentContext = 0 (Red Three). Hardware's
@@ -541,6 +542,7 @@ void deliverExceptionTo(Ctx& c, u32 exc, u32 pc, u32 handlerFn, u32 arg) {
         c.r[3] = handlerFn ? ctx : exc;
         c.r[4] = handlerFn ? arg : ctx;
         c.lr = 0;
+        if (sp) c.r[1] = sp;
         dispatch(c, handler);
         logf("irq", "exception %u handler %08X returned instead of loading a context", exc, handler);
     }
@@ -564,9 +566,11 @@ u64 g_safepoints = 0, g_exceptions = 0;  // R2_GX_LOG statistics
 
 void safepoint(Ctx& c, u32 pc) {
     g_safepoints++;
+    pipeSync();
     // a save state request: the snapshot is taken here, with only recompiled frames (and the
     // runtime's own exception / page fault frames) below
-    if (state::g_pending) [[unlikely]] state::service(c);
+    // (not while a page fault is being handled: on Linux that runs inside a signal handler)
+    if (state::g_pending && !g_vmFaults) [[unlikely]] state::service(c);
     g_irqPending = 0;
     gfxBridgeService();  // (the bridge thread may wait for a frame to start or end)
     runDueEvents();

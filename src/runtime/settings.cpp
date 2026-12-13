@@ -92,6 +92,12 @@ void set(const std::string& key, const std::string& value) {
     }
     else if (key == "fps") { for (int f : kFpsChoices) if (f == n) s.fps = n; }
     else if (key == "show_fps") s.showFps = parseBool(value);
+    else if (key == "show_game_time" || key == "show_input") {
+        int& place = key == "show_input" ? s.inputDisplay : s.gameTime;
+        for (int i = 0; i < kOverlayPlaceCount; i++)
+            if (value == kOverlayPlaceNames[i]) place = i;
+    }
+    else if (key == "skip_credits") s.skipCredits = parseBool(value);
     // auto / on / off (1.1.1 wrote 0 or 1: its 0 was everyone's default, so it reads as auto)
     else if (key == "vsync") s.vsync = value == "on" || value == "1" ? 1 : value == "off" ? 0 : -1;
     else if (key == "pause_in_menu") s.pauseInMenu = parseBool(value);
@@ -305,11 +311,12 @@ std::string summary() {
     char b[4096];
     snprintf(b, sizeof b,
              "disc_path=%s disc2_path=%s launcher=%d check_updates=%d discord_presence=%d fullscreen=%d resolution=%s msaa=%d anisotropy=%d aspect=%s fps=%d ubershaders=%d precompile_shaders=%d full_cpu_speed=%d hud_edges=%d tile_menus=%d game_dither=%d crt_gamma=%d hdr=%d hdr_peak=%d hdr_paper=%d "
-             "show_fps=%d vsync=%s pause_in_menu=%d confine_mouse=%d volume=%d background_audio=%d speakers=%s no_letterbox=%d crawl_shade=%d start_disc=%d language=%s controller_port=%d mantis_card=%s mantis_saves=%s skip_logos=%d fast_disc=%d invincible=%d pass_torture=%d "
+             "show_fps=%d show_game_time=%s show_input=%s skip_credits=%d vsync=%s pause_in_menu=%d confine_mouse=%d volume=%d background_audio=%d speakers=%s no_letterbox=%d crawl_shade=%d start_disc=%d language=%s controller_port=%d mantis_card=%s mantis_saves=%s skip_logos=%d fast_disc=%d invincible=%d pass_torture=%d "
              "infinite_ammo=%d infinite_o2=%d infinite_grip=%d no_reload=%d stealth_suit=%d bandana=%d custom_textures=%d prefetch_textures=%d "
              "textures_folder=%s button_layout=%s keyboard_layout=%s lower_weapon=%s mouse_speed=%d mouse_raw=%d aim_mouse=%d kbm_own=%d pad_own=%d trigger_quick=%d button_prompts=%s stick_deadzone=%d stick_sensitivity=%d stick_curve=%s cstick_deadzone=%d cstick_sensitivity=%d invert_y=%d diagonal_run=%d rumble_strength=%d gyro=%s gyro_button=%s gyro_speed=%d/%d gyro_invert_y=%d touch_controls=%d touch_size=%d touch_opacity=%d touch_layout=%s state_slot=%d achievements=%d ra_account=%s ra_notifications=%d ra_encore=%d",
              s.discPath.empty() ? "-" : s.discPath.c_str(), s.disc2Path.empty() ? "-" : s.disc2Path.c_str(), s.launcher, s.checkUpdates, s.discordPresence, s.fullscreen, resolutionName(s.resolution), s.msaa, s.anisotropy, aspectName(s.aspect), s.fps, s.ubershaders, s.precompileShaders, s.fullCpuSpeed, s.hudEdges,
-             s.tileMenus, s.gameDither, s.crtGamma, s.hdr, s.hdrPeak, s.hdrPaper, s.showFps, s.vsync < 0 ? "auto" : s.vsync ? "on" : "off", s.pauseInMenu, s.confineMouse, s.volume, s.backgroundAudio, speakersName(s.speakers), s.noLetterbox, s.crawlShade, s.startDisc,
+             s.tileMenus, s.gameDither, s.crtGamma, s.hdr, s.hdrPeak, s.hdrPaper, s.showFps, kOverlayPlaceNames[std::clamp(s.gameTime, 0, kOverlayPlaceCount - 1)],
+             kOverlayPlaceNames[std::clamp(s.inputDisplay, 0, kOverlayPlaceCount - 1)], s.skipCredits, s.vsync < 0 ? "auto" : s.vsync ? "on" : "off", s.pauseInMenu, s.confineMouse, s.volume, s.backgroundAudio, speakersName(s.speakers), s.noLetterbox, s.crawlShade, s.startDisc,
              kLanguageNames[std::clamp(s.language, 0, kLanguageCount - 1)], s.controllerPort,
              kMantisCardNames[std::clamp(s.mantisCard, -1, kMantisCardCount - 2) + 1], kMantisSavesNames[std::clamp(s.mantisSaves, -1, 1) + 1], s.skipLogos,
              s.fastDisc, s.invincible, s.passTorture, s.infiniteAmmo, s.infiniteO2, s.infiniteGrip, s.noReload, s.stealthSuit, s.bandana,
@@ -359,6 +366,12 @@ bool save() {
     fprintf(f, "aspect=%d\n", int(s.aspect));
     fprintf(f, "fps=%d\n", s.fps);
     fprintf(f, "show_fps=%d\n", s.showFps);
+    fprintf(f, "# the game's own play time / the controls as the game gets them, over the game: off, top_right, top_center,\n"
+               "# top_left, bottom_left, bottom_center, bottom_right\n");
+    fprintf(f, "show_game_time=%s\n", kOverlayPlaceNames[std::clamp(s.gameTime, 0, kOverlayPlaceCount - 1)]);
+    fprintf(f, "show_input=%s\n", kOverlayPlaceNames[std::clamp(s.inputDisplay, 0, kOverlayPlaceCount - 1)]);
+    fprintf(f, "# 1: the staff roll at the end of the game is skipped (the scenes after it still play)\n");
+    fprintf(f, "skip_credits=%d\n", s.skipCredits);
     fprintf(f, "# V-Sync: frames wait for the display's refresh (0: shown as soon as they are ready)\n");
     fprintf(f, "# V-Sync: auto (on where a laptop shows its dedicated graphics chip's frames through the other), on or off\n");
     fprintf(f, "vsync=%s\n", s.vsync < 0 ? "auto" : s.vsync ? "on" : "off");

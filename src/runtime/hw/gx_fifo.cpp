@@ -6,6 +6,10 @@
 // GP link, the normal immediate mode) its write pointer follows the PI's. Display lists are
 // recorded by pointing the PI FIFO at a buffer with the link off, and executed later through
 // CALL_DL. The GPU is infinitely fast here: commands run as soon as they are complete.
+//
+// The gather pipe collects up to kPipe bytes before they go on (the recompiled code stores into it
+// directly, gen.h gp32): everything that could tell the difference - hardware register accesses,
+// interrupts, waits, PPCSync - first moves the complete 32-byte bursts along (pipeSync).
 #include "gx_fifo.h"
 
 #include <algorithm>
@@ -45,197 +49,111 @@ u32 s_cpBase = 0, s_cpEnd = 0, s_cpWp = 0, s_cpRp = 0, s_cpHi = 0, s_cpLo = 0, s
 u16 s_cpCr = 0;
 std::vector<u8> s_cmd;  // bytes of an incomplete command read from the CP FIFO
 
-u32 s_vcdLo = 0, s_vcdHi = 0;
-u32 s_vatA[8] = {}, s_vatB[8] = {}, s_vatC[8] = {};
+GxSizer s_sizer;  // command lengths
 
-u32 compSize(u32 fmt) {
-    switch (fmt) {
-    case 0: case 1: return 1;
-    case 2: case 3: return 2;
-    case 4: return 4;
-    default: return 0;
-    }
-}
-u32 colSize(u32 fmt) {
-    switch (fmt) {
-    case 0: case 3: return 2;
-    case 1: case 4: return 3;
-    case 2: case 5: return 4;
-    default: return 0;
-    }
-}
-u32 idxSize(u32 type) { return type == 2 ? 1 : type == 3 ? 2 : 0; }
-
-u32 vertexSize(u32 fmt) {
-    const u32 lo = s_vcdLo, hi = s_vcdHi, A = s_vatA[fmt], B = s_vatB[fmt], C = s_vatC[fmt];
-    u32 size = 0;
-    for (int i = 0; i < 9; i++)
-        if (lo & (1u << i)) size += 1;  // PNMTXIDX, TEX0..7MTXIDX
-    const u32 pos = (lo >> 9) & 3;
-    if (pos == 1) size += compSize((A >> 1) & 7) * ((A & 1) ? 3 : 2);
-    else size += idxSize(pos);
-    const u32 nrm = (lo >> 11) & 3;
-    const bool nbt = (A >> 9) & 1;
-    if (nrm == 1) size += compSize((A >> 10) & 7) * (nbt ? 9 : 3);
-    else if (nrm) size += idxSize(nrm) * ((nbt && (A >> 31)) ? 3 : 1);
-    const u32 c0 = (lo >> 13) & 3, c1 = (lo >> 15) & 3;
-    if (c0 == 1) size += colSize((A >> 14) & 7);
-    else size += idxSize(c0);
-    if (c1 == 1) size += colSize((A >> 18) & 7);
-    else size += idxSize(c1);
-    struct Tex {
-        u32 cnt, fmt;
-    } tex[8] = {
-        {(A >> 21) & 1, (A >> 22) & 7}, {B & 1, (B >> 1) & 7},         {(B >> 9) & 1, (B >> 10) & 7},
-        {(B >> 18) & 1, (B >> 19) & 7}, {(B >> 27) & 1, (B >> 28) & 7}, {(C >> 5) & 1, (C >> 6) & 7},
-        {(C >> 14) & 1, (C >> 15) & 7}, {(C >> 23) & 1, (C >> 24) & 7},
-    };
-    for (int i = 0; i < 8; i++) {
-        const u32 t = (hi >> (2 * i)) & 3;
-        if (t == 1) size += compSize(tex[i].fmt) * (tex[i].cnt ? 2 : 1);
-        else size += idxSize(t);
-    }
-    return size;
-}
-
-inline u32 be32(const u8* p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
-inline u32 be16(const u8* p) { return (u32(p[0]) << 8) | p[1]; }
-
-// Length of the command at p, or 0 if more bytes are needed.
-size_t cmdLength(const u8* p, size_t avail) {
-    const u8 op = p[0];
-    if (op >= 0x80 && op < 0xC0) {
-        if (avail < 3) return 0;
-        const u32 vs = vertexSize(op & 7);
-        if (!vs && be16(p + 1)) {
-            static int warned = 0;
-            if (warned++ < 8)
-                logf("gx", "draw %02X with %u vertices of size 0: VCD %08X/%08X VAT %08X %08X %08X", op, be16(p + 1), s_vcdLo,
-                     s_vcdHi, s_vatA[op & 7], s_vatB[op & 7], s_vatC[op & 7]);
-        }
-        return 3 + size_t(be16(p + 1)) * vs;
-    }
-    switch (op) {
-    case 0x00: case 0x48: return 1;
-    case 0x08: return 6;
-    case 0x10:
-        if (avail < 5) return 0;
-        return 5 + 4 * size_t((be32(p + 1) >> 16) + 1);
-    case 0x20: case 0x28: case 0x30: case 0x38: return 5;
-    case 0x40: return 9;
-    case 0x61: return 5;
-    default: return 1;  // unknown: skip a byte and resynchronize
-    }
-}
-
-void runDisplayList(u32 addr, u32 size, int depth);
-
-struct Recent {  // last commands, for desync reports
-    u32 len = 0;
-    bool dl = false;
-    u8 bytes[12] = {};
-};
-Recent s_recent[48];
-u32 s_recentPos = 0;
+void runDisplayList(u32 addr, u32 size);
 
 int s_cmdLog = 0;     // R2_FIFO_LOG=2: every command (first 16 bytes) once the GP FIFO has moved
 int s_gpFifoSets = 0;  // GP FIFO base writes (GXSetGPFifo)
 
-void execute(const u8* p, size_t len, int depth) {
-    const u8 op = p[0];
-    bool known = true;
-    int event = -1;  // a draw done or token (GpEvent)
-    u16 token = 0;
-    if (s_cmdLog >= 2 && s_gpFifoSets >= 2 && op != 0x00) {
-        char hexb[64] = {};
-        for (size_t k = 0; k < len && k < 16; k++) snprintf(hexb + 3 * k, 4, "%02X ", p[k]);
-        logf("cmd", "%s%s(len %zu)", depth ? "DL " : "", hexb, len);
-    }
-    if (op >= 0x80 && op < 0xC0) {
-        s_stats.draws++;
-        s_stats.vertices += be16(p + 1);
-    } else {
-        switch (op) {
-        case 0x00: case 0x48: break;
-        case 0x08: {
-            s_stats.cp++;
-            const u8 reg = p[1];
-            const u32 v = be32(p + 2);
-            if (reg == 0x50) s_vcdLo = v;
-            else if (reg == 0x60) s_vcdHi = v;
-            else if ((reg & 0xF8) == 0x70) s_vatA[reg & 7] = v;
-            else if ((reg & 0xF8) == 0x80) s_vatB[reg & 7] = v;
-            else if ((reg & 0xF8) == 0x90) s_vatC[reg & 7] = v;
-            break;
-        }
-        case 0x10: s_stats.xf++; break;
-        case 0x20: case 0x28: case 0x30: case 0x38: s_stats.xf++; break;
-        case 0x40: {
-            s_stats.dl++;
-            const u32 a = be32(p + 1), n = be32(p + 5);
-            if (s_cmdLog >= 2 && s_gpFifoSets >= 2) logf("gx", "call display list %08X size %X", a, n);
-            if (depth == 0) runDisplayList(a, n, depth + 1);
-            break;
-        }
-        case 0x61: {
-            s_stats.bp++;
-            const u32 v = be32(p + 1);
-            const u8 reg = u8(v >> 24);
-            if (s_log && (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52))
-                logf("gx", "BP %02X = %06X%s", reg, v & 0xFFFFFF, depth ? " (display list)" : "");
-            event = reg == 0x45 && (v & 2) ? kGpFinish : reg == 0x47 ? kGpTokenIrq : reg == 0x48 ? kGpToken : -1;
-            token = u16(v);
-            if (!s_gpEventHook) {
-                if (event == kGpFinish) peFinish();
-                else if (event >= 0) peToken(token, event == kGpTokenIrq);
+std::string hexBytes(const u8* p, size_t n) {
+    std::string s;
+    char b[4];
+    for (size_t i = 0; i < n; i++) snprintf(b, sizeof b, "%02X ", p[i]), s += b;
+    return s;
+}
+
+void unknownCommand(const u8* p, size_t pos, size_t size, bool dl) {
+    if (s_stats.unknown++ >= 16) return;
+    const size_t from = pos > 64 ? pos - 64 : 0;
+    logf("gx", "unknown FIFO opcode %02X (%s); VCD %08X/%08X; before it: %s| then: %s", p[pos], dl ? "display list" : "FIFO", s_sizer.vcdLo,
+         s_sizer.vcdHi, hexBytes(p + from, pos - from).c_str(), hexBytes(p + pos, size - pos < 16 ? size - pos : 16).c_str());
+}
+
+// The complete commands in [p, p + size); returns how many bytes they take. The renderer gets
+// them in runs as they lie in memory, display list contents inline (not the CALL_DL), the ones
+// the CPU waits on alone (gxSyncReg).
+size_t runCommands(const u8* p, size_t size, bool dl) {
+    size_t pos = 0, run = 0;  // [run, pos): not handed over yet
+    const auto handOver = [&](size_t end) {
+        if (end > run && s_sink) s_sink(p + run, u32(end - run));
+        run = end;
+    };
+    while (pos < size) {
+        const u8 op = p[pos];
+        const size_t len = s_sizer.length(p + pos, size - pos);
+        if (!len || pos + len > size) break;
+        if (s_cmdLog >= 2 && s_gpFifoSets >= 2 && op) [[unlikely]]
+            logf("cmd", "%s%s(len %zu)", dl ? "DL " : "", hexBytes(p + pos, len < 16 ? len : 16).c_str(), len);
+        if (op >= 0x80) {
+            if (op >= 0xC0) [[unlikely]] {
+                handOver(pos);
+                unknownCommand(p, pos, size, dl);
+                run = pos + len;
             }
-            break;
-        }
-        default:
-            known = false;
-            if (s_stats.unknown++ < 16) {
-                logf("gx", "unknown FIFO opcode %02X (%s); last commands, oldest first:", op, depth ? "display list" : "FIFO");
-                for (u32 i = 0; i < 48; i++) {
-                    const Recent& r = s_recent[(s_recentPos + i) % 48];
-                    if (!r.len) continue;
-                    char hexb[64] = {};
-                    for (u32 k = 0; k < r.len && k < 12; k++) snprintf(hexb + 3 * k, 4, "%02X ", r.bytes[k]);
-                    logf("gx", "  %s len %5u: %s", r.dl ? "DL  " : "FIFO", r.len, hexb);
+            s_stats.draws++;
+            s_stats.vertices += gxBe16(p + pos + 1);
+        } else {
+            switch (op) {
+            case 0x00: case 0x48: break;
+            case 0x08:
+                s_stats.cp++;
+                s_sizer.cp(p[pos + 1], gxBe32(p + pos + 2));
+                break;
+            case 0x10: case 0x20: case 0x28: case 0x30: case 0x38: s_stats.xf++; break;
+            case 0x40: {
+                s_stats.dl++;
+                const u32 a = gxBe32(p + pos + 1), n = gxBe32(p + pos + 5);
+                if (s_cmdLog >= 2 && s_gpFifoSets >= 2) logf("gx", "call display list %08X size %X", a, n);
+                handOver(pos);
+                run = pos + len;
+                if (!dl) runDisplayList(a, n);
+                break;
+            }
+            case 0x61: {
+                s_stats.bp++;
+                const u8 reg = p[pos + 1];
+                if (!gxSyncReg(reg)) break;
+                const u32 v = gxBe32(p + pos + 1);
+                handOver(pos);
+                if (s_log) logf("gx", "BP %02X = %06X%s", reg, v & 0xFFFFFF, dl ? " (display list)" : "");
+                const int event = reg == 0x45 && (v & 2) ? kGpFinish : reg == 0x47 ? kGpTokenIrq : reg == 0x48 ? kGpToken : -1;
+                if (!s_gpEventHook) {
+                    if (event == kGpFinish) peFinish();
+                    else if (event >= 0) peToken(u16(v), event == kGpTokenIrq);
+                    handOver(pos + len);
+                } else {
+                    handOver(pos + len);
+                    if (event >= 0) {
+                        s_gpEventHook(event, u16(v));  // (after the command: the renderer reaches it there)
+                        // (the game sees the draw done or token at its next interrupt check: the
+                        // renderer has the commands before it by then)
+                        if (s_syncHook) s_syncHook(kGxToken);
+                    }
                 }
+                break;
             }
-            break;
+            default:
+                handOver(pos);
+                unknownCommand(p, pos, size, dl);
+                run = pos + len;
+                break;
+            }
         }
+        pos += len;
     }
-    {
-        Recent& r = s_recent[s_recentPos++ % 48];
-        r.len = u32(len);
-        r.dl = depth != 0;
-        memcpy(r.bytes, p, len < 12 ? len : 12);
-    }
-    // The renderer gets every command, display list contents inline (not the CALL_DL).
-    if (s_sink && op != 0x40 && known) s_sink(p, u32(len));
-    if (event >= 0) {
-        if (s_gpEventHook) s_gpEventHook(event, token);  // (after the command: the renderer reaches it there)
-        // (the game sees the draw done or token at its next interrupt check: the renderer has the
-        // commands before it by then)
-        if (s_syncHook) s_syncHook(kGxToken);
-    }
+    handOver(pos);
+    return pos;
 }
 
 // Commands in a display list run with the current CP state.
-void runDisplayList(u32 addr, u32 size, int depth) {
+void runDisplayList(u32 addr, u32 size) {
     const u8* base = physPtr(addr, size);
     if (!base) {
         logf("gx", "display list outside memory: %08X size %X", addr, size);
         return;
     }
-    size_t pos = 0;
-    while (pos < size) {
-        const size_t len = cmdLength(base + pos, size - pos);
-        if (!len || pos + len > size) break;
-        execute(base + pos, len, depth);
-        pos += len;
-    }
+    runCommands(base, size, true);
 }
 
 // CP_CR bits
@@ -329,14 +247,8 @@ void cpRunNow() {
         s_cpRp += n;
         if (s_cpRp >= s_cpEnd + 32) s_cpRp = s_cpBase;
     }
-    size_t pos = 0;
-    while (pos < s_cmd.size()) {
-        const size_t len = cmdLength(&s_cmd[pos], s_cmd.size() - pos);
-        if (!len || pos + len > s_cmd.size()) break;
-        execute(&s_cmd[pos], len, 0);
-        pos += len;
-    }
-    s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(pos));
+    const size_t used = runCommands(s_cmd.data(), s_cmd.size(), false);
+    s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(used));
     if (bpNow && s_gpEventHook) s_gpEventHook(kGpBreakpoint, s_bpGen);  // (after the commands before it)
     if (s_syncHook) s_syncHook(s_bpHit ? kGxBreakpoint : kGxRunEnd);
     cpUpdateIrq();
@@ -367,44 +279,59 @@ void gxInit() {
 
 // --- gather pipe ------------------------------------------------------------------------
 // The CPU's write-gather buffer: memory sees 32-byte bursts (the SDK pads with NOPs to flush).
-namespace {
-u8 s_gp[64];
-u32 s_gpLen = 0;
+constexpr u32 kPipe = 2048;
+alignas(64) u8 g_pipeBuf[kPipe + 64];
+u8* g_pipe = g_pipeBuf;
+u8* g_pipeEnd = g_pipeBuf + kPipe;
 
-void burst() {
-    const u32 wp = s_piWp & 0x03FFFFE0;
-    u8* dst = physPtr(wp, 32);
-    if (!dst || !s_piEnd) {
-        static int n = 0;
-        if (n++ < 8) logf("gx", "gather pipe burst lost: no CPU FIFO (base %08X end %08X wp %08X)", s_piBase, s_piEnd, s_piWp);
-        return;
+// The complete bursts in the buffer go to the CPU FIFO; what is left of the last one stays.
+void pipeSync() {
+    const u32 have = u32(g_pipe - g_pipeBuf), n = have & ~31u;
+    if (!n) return;
+    s_stats.bytes += n;
+    const bool link = s_cpCr & CR_LINK;
+    for (u32 done = 0; done < n;) {
+        const u32 wp = s_piWp & 0x03FFFFE0, end = s_piEnd + 32;
+        u32 k = n - done;
+        if (wp < end) k = k < end - wp ? k : end - wp;
+        else k = 32;
+        u8* dst = s_piEnd ? physPtr(wp, k) : nullptr;
+        if (!dst) {
+            static int lost = 0;
+            if (lost++ < 8) logf("gx", "gather pipe: %u bytes lost, no CPU FIFO (base %08X end %08X wp %08X)", n - done, s_piBase, s_piEnd, s_piWp);
+            break;
+        }
+        memcpy(dst, g_pipeBuf + done, k);
+        done += k;
+        u32 nwp = wp + k;
+        u32 wrap = s_piWp & s_piWrap;
+        if (nwp >= end) {  // past the end of the buffer: wrap
+            nwp = s_piBase;
+            wrap ^= s_piWrap;
+            static int c = 0, d = 0;
+            if (s_wrapLog && link && c++ < 400) logf("fifo", "CPU FIFO wrapped (base %08X end %08X): wrap flag %d", s_piBase, s_piEnd, wrap ? 1 : 0);
+            // unlinked with a buffer of more than one block: a display list being recorded overflowed
+            // (GXEndDisplayList sees the flag and returns 0)
+            if (s_wrapLog && !link && s_piEnd > s_piBase && d++ < 50)
+                logf("fifo", "display list buffer wrapped (base %08X end %08X): wrap flag %d", s_piBase, s_piEnd, wrap ? 1 : 0);
+        }
+        s_piWp = nwp | wrap;
+        if (link) {  // linked: what the CPU writes also advances the GP's write pointer
+            s_cpWp += k;
+            if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase + (s_cpWp - (s_cpEnd + 32));
+        }
     }
-    memcpy(dst, s_gp, 32);
-    u32 nwp = wp + 32;
-    u32 wrap = s_piWp & s_piWrap;
-    if (nwp >= s_piEnd + 32) {  // past the end of the buffer: wrap
-        nwp = s_piBase;
-        wrap ^= s_piWrap;
-        static int n = 0, d = 0;
-        if (s_wrapLog && (s_cpCr & CR_LINK) && n++ < 400)
-            logf("fifo", "CPU FIFO wrapped (base %08X end %08X): wrap flag %d", s_piBase, s_piEnd, wrap ? 1 : 0);
-        // unlinked with a buffer of more than one block: a display list being recorded overflowed
-        if (s_wrapLog && !(s_cpCr & CR_LINK) && s_piEnd > s_piBase && d++ < 50)
-            logf("fifo", "display list buffer wrapped (base %08X end %08X): wrap flag %d", s_piBase, s_piEnd, wrap ? 1 : 0);
-    }
-    s_piWp = nwp | wrap;
-    if (s_cpCr & CR_LINK) {  // linked: each burst also advances the GP's write pointer
-        s_cpWp += 32;
-        if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
+    if (have > n) memmove(g_pipeBuf, g_pipeBuf + n, have - n);
+    g_pipe = g_pipeBuf + (have - n);
+    if (link) {
         cpRun();
         cpUpdateIrq();  // watermarks (cpRun returns early while reading is off)
     }
 }
-}  // namespace
+void pipeFull() { pipeSync(); }
 
 void gxFifoWrite(u32 v, int size) {
-    s_stats.bytes += u32(size);
-    u8* d = s_gp + s_gpLen;  // big-endian into the pipe (s_gp has room past 32 bytes)
+    u8* d = g_pipe;
     if (size == 4) {
         const u32 b = __builtin_bswap32(v);
         memcpy(d, &b, 4);
@@ -414,29 +341,25 @@ void gxFifoWrite(u32 v, int size) {
     } else {
         *d = u8(v);
     }
-    s_gpLen += u32(size);
-    if (s_gpLen >= 32) {
-        burst();
-        s_gpLen -= 32;
-        if (s_gpLen) memcpy(s_gp, s_gp + 32, s_gpLen);
-    }
+    g_pipe = d + size;
+    if (g_pipe >= g_pipeEnd) pipeFull();
 }
 
 void gxFlushGatherPipe() {
-    if (!s_gpLen) return;
-    memset(s_gp + s_gpLen, 0, 32 - s_gpLen);  // NOPs
-    s_gpLen = 0;
-    burst();
+    pipeSync();
+    const u32 have = u32(g_pipe - g_pipeBuf);
+    if (!have) return;
+    memset(g_pipe, 0, 32 - have);  // NOPs
+    g_pipe = g_pipeBuf + 32;
+    pipeSync();
 }
 
 void gxResetGatherPipe() {
+    pipeSync();
     static int n = 0;
-    if (s_gpLen && n++ < 16) {
-        char b[100] = {};
-        for (u32 i = 0; i < s_gpLen && i < 32; i++) snprintf(b + 3 * i, 4, "%02X ", s_gp[i]);
-        logf("gx", "gather pipe reset with %u bytes pending: %s", s_gpLen, b);
-    }
-    s_gpLen = 0;
+    const u32 have = u32(g_pipe - g_pipeBuf);
+    if (have && n++ < 16) logf("gx", "gather pipe reset with %u bytes pending: %s", have, hexBytes(g_pipeBuf, have).c_str());
+    g_pipe = g_pipeBuf;
 }
 
 // --- PI FIFO registers (0xCC00300C..0x14) ---------------------------------------------------
@@ -470,7 +393,7 @@ bool fifoLog() {
 }
 
 void gxPiWrite(u32 off, u32 v) {
-    if (fifoLog()) logf("fifo", "PI %02X = %08X (gp pending %u)", off, v, s_gpLen);
+    if (fifoLog()) logf("fifo", "PI %02X = %08X (gp pending %u)", off, v, u32(g_pipe - g_pipeBuf));
     switch (off) {
     case 0x0C: s_piBase = v & 0x03FFFFE0; break;
     // Battle of Hoth records display lists with base 0, end 0x04000000 (past all memory: no wrap)
@@ -563,6 +486,7 @@ void gxCpWrite(u32 off, u16 v) {
 #include "../savestate.h"
 namespace rt {
 void gxFifoSaveState(state::Writer& w) {
+    pipeSync();
     w.section("GXFF");
     w.pod(s_piBase);
     w.pod(s_piEnd);
@@ -577,14 +501,10 @@ void gxFifoSaveState(state::Writer& w) {
     w.pod(s_cpBp);
     w.pod(s_cpCr);
     w.vec(s_cmd);
-    w.pod(s_vcdLo);
-    w.pod(s_vcdHi);
-    w.pod(s_vatA);
-    w.pod(s_vatB);
-    w.pod(s_vatC);
+    w.pod(s_sizer);
     w.pod(s_bpHit);
-    w.pod(s_gp);
-    w.pod(s_gpLen);
+    w.pod(u32(g_pipe - g_pipeBuf));
+    w.bytes(g_pipeBuf, 32);
     w.pod(s_gpFifoSets);
 }
 
@@ -603,15 +523,11 @@ void gxFifoLoadState(state::Reader& r) {
     r.pod(s_cpBp);
     r.pod(s_cpCr);
     r.vec(s_cmd);
-    r.pod(s_vcdLo);
-    r.pod(s_vcdHi);
-    r.pod(s_vatA);
-    r.pod(s_vatB);
-    r.pod(s_vatC);
+    r.pod(s_sizer);
     r.pod(s_bpHit);
     s_bpReached = s_bpHit;
-    r.pod(s_gp);
-    r.pod(s_gpLen);
+    g_pipe = g_pipeBuf + (r.get<u32>() & 31);
+    r.bytes(g_pipeBuf, 32);
     r.pod(s_gpFifoSets);
     cpUpdateIrq();
 }

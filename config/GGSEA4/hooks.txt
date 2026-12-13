@@ -5,6 +5,11 @@
 #   noentry drop a false-positive entry
 #   idle    head of a spin-wait loop: its back-edge blocks the host thread until an event
 #           is due instead of spinning (the loop can only end through an interrupt)
+#   nopoll  loop head whose back-edges take no interrupts
+#   noinline  a small function never expanded at its calls (src/recompiler/flow.cpp)
+#   restores  the function leaves r1, r2, r13-r31, f14-f31 and cr2-cr4 as its callers had them, though
+#           the recompiler cannot prove it (gen/<ID>/functions.txt lists the ones it cannot): callers
+#           then keep them in locals across the call
 
 # OS context switching runs on host fibers (src/runtime/threads.cpp)
 savectx OSSaveContext
@@ -81,3 +86,10 @@ hle     FirstPersonView
 
 # The game's English texts name the GameCube's buttons ("Press A Button to use"): with another controller or the keyboard and mouse they name the player's own (src/runtime/game_text.cpp, issue #60)
 hle     TextLayout
+
+# Skip credits: the staff roll's text taken to its end, so the roll ends as it starts (src/runtime/hle_game.cpp, issue #64)
+hle     StaffRollUpdate
+
+# The stage files' decompression: zlib's decoding loop and checksum, native (src/runtime/hle_zlib.cpp)
+hle     ZInflateFast
+hle     ZAdler32

@@ -210,6 +210,7 @@ pthread_t s_bridgeThread{};
 #endif
 
 void onCommand(const u8* p, u32 len);
+void bridgeCommands(const u8* p, u32 len);
 void gpSync(int cause);
 
 inline void cpuRelax() {
@@ -269,7 +270,7 @@ void processRecords(u32 max) {
         memcpy(&h, s_ring + idx, 4);
         const u32 type = h >> 28, len = h & 0x0FFFFFFF;
         const u8* p = s_ring + idx + 4;
-        if (type == kRecCmd) onCommand(p, len);
+        if (type == kRecCmd) bridgeCommands(p, len);
         else if (type == kRecVi) memcpy(&s_viCopy, p, sizeof s_viCopy);
         else if (type == kRecGp) {
             GpReached e;
@@ -377,7 +378,8 @@ void bridgeLoop() {
     }
 }
 
-// The sink in threaded mode: one record per command.
+// The sink in threaded mode: one record per run of commands (gx_fifo.cpp hands the ones the CPU
+// waits on, and copies, over alone).
 u8* ringReserve(u32 bytes) {
     const auto waitRoom = [](u64 need) {
         if (s_wLocal + need - s_rpos.load(std::memory_order_acquire) <= kRingSize) return;
@@ -413,7 +415,7 @@ void queueCommand(const u8* p, u32 len) {
     }
     if (len + 4 > kRingSize / 4) {  // (larger than any this game sends: translated here)
         const bool took = catchUp();
-        onCommand(p, len);
+        bridgeCommands(p, len);
         if (took) mainUnlock();
         return;
     }
@@ -2537,6 +2539,21 @@ void onCommand(const u8* p, u32 len) {
     }
 }
 
+// gx_fifo.cpp's sink: commands as they lie in the stream, one after another
+GxSizer s_bridgeSizer;
+void bridgeCommands(const u8* p, u32 len) {
+    for (u32 pos = 0; pos < len;) {
+        const u32 n = u32(s_bridgeSizer.length(p + pos, len - pos));
+        if (!n || n > len - pos) [[unlikely]] {  // (the CP model only hands over complete ones)
+            logf("gx", "bridge: command %02X does not fit its run", p[pos]);
+            return;
+        }
+        if (p[pos] == 0x08) s_bridgeSizer.cp(p[pos + 1], gxBe32(p + pos + 2));
+        if (p[pos] != 0x00 || !s_inFrame) onCommand(p + pos, n);
+        pos += n;
+    }
+}
+
 #ifdef _WIN32
 void sendToBack(void* hwnd) {
     constexpr unsigned SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
@@ -2843,7 +2860,7 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     precompileShaders();
     s_enabled = true;
     if (s_xfbScaleX != 1.f) AuroraSetXfbScaleX(s_xfbScaleX);  // set before Aurora was up
-    gxSetSink(onCommand);
+    gxSetSink(bridgeCommands);
     gxSetSyncHook(onGxSync);
 #if defined(_WIN32) || defined(__APPLE__)
     constexpr bool kThreadDefault = false;
@@ -3214,7 +3231,7 @@ void bridgeAfterLoad() {
         if (!s_cpValid[reg]) continue;
         cmd = {0x08, u8(reg)};
         put32(s_cp[reg]);
-        onCommand(cmd.data(), u32(cmd.size()));
+        bridgeCommands(cmd.data(), u32(cmd.size()));
     }
     for (u32 a = 0; a < kXfShadow; a++) {  // XF, in the blocks the game loaded
         const u32 n = std::min<u32>(s_xfBlock[a], kXfShadow - a);
@@ -3222,13 +3239,13 @@ void bridgeAfterLoad() {
         cmd = {0x10};
         put32(((n - 1) << 16) | a);
         for (u32 i = 0; i < n; i++) put32(s_xfMem[a + i]);
-        onCommand(cmd.data(), u32(cmd.size()));
+        bridgeCommands(cmd.data(), u32(cmd.size()));
     }
     for (u32 reg = 0; reg < 256; reg++) {  // BP
         if (!s_bpValid[reg] || !replayedBp(reg)) continue;
         cmd = {0x61};
         put32((reg << 24) | (s_bp[reg] & 0xFFFFFF));
-        onCommand(cmd.data(), u32(cmd.size()));
+        bridgeCommands(cmd.data(), u32(cmd.size()));
     }
     sendScissor();
     sendViewport();

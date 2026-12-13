@@ -106,10 +106,15 @@ the quick ones: resume, the save state slot, save and load.
   disc images work too.
 - **Save states, fast loading and skipped intro logos.** The game starts straight at its title
   screen.
+- **For speedruns** (all off by default). The game's own play time on the screen, the one its saves
+  and the results show (GAME, "In-game time"); an input display of the controls as the game gets
+  them (CONTROLS, "Input display"); and "Skip credits" (GAME), which ends the staff roll at once and
+  goes on to the scenes after it and the results.
 - **RetroAchievements** (sign in through your browser, so a password manager can fill it in) and
   **Discord Rich Presence**.
-- **Steam Deck.** Full CPU speed while the game runs, for 60 fps where SteamOS's default holds it
-  at 30 (see Building (Linux)).
+- **Steam Deck.** A steady 60 fps with room to spare: without the limit, the busiest place
+  measured, the Cargo Dock, runs at 84 fps on a Deck OLED. The game asks for full CPU speed while
+  it runs (see Building (Linux)).
 - **Session logs.** Every start writes one, for bug reports (see Reporting a problem).
 
 **RecompLauncher.** The Windows zip, the Linux AppImages and the macOS zip carry a
@@ -173,7 +178,7 @@ tools/build_linux.sh --disc "<your Twin Snakes disc 1.rvz>"     # -> build/linux
 
 On a Steam Deck the game asks SteamOS for full CPU speed while it runs (F1, DISPLAY ->
 PERFORMANCE, "Full CPU speed", on by default) and puts the old setting back when it quits:
-SteamOS otherwise keeps the CPU near its base clock, and busy places run at 30 fps.
+SteamOS otherwise keeps the CPU near its base clock.
 
 ## Building (macOS, Apple Silicon)
 
@@ -214,7 +219,9 @@ the game's pause screen and PAUSE holds the whole game until the next touch. A t
 in the left half of the screen is the control stick, in the right half the C-stick (the corner
 view), each where the thumb lands. On a phone the menu is drawn larger, across the whole screen.
 CONTROLS > TOUCH CONTROLS sets their size and opacity, and "Arrange controls" moves, sizes or hides
-each one. The back button or gesture, or the menu button at the left, opens the menu. A save state
+each one. A controller's vibration needs Android 12 or newer and a controller whose motors Android
+can drive; with any other one the phone or tablet vibrates instead, if it can (the log's controller
+line says which). The back button or gesture, or the menu button at the left, opens the menu. A save state
 loads only in the session that made it. Updates: the menu says when a new version is out and
 opens its page; install the new APK over the old one.
 
@@ -224,12 +231,13 @@ platforms;android-35 and a JDK 17+).
 
 ## Reporting a problem
 
-Open an issue on the [Issues](../../issues/new/choose) page and pick **Bug report** (or **Feature
-request** for an idea): the form asks for what helps. Please check the open issues first, and
-report one problem per issue. What to have at hand:
+Open an issue on the [Issues](../../issues/new/choose) page and pick **Bug report**: the form asks
+for what helps. Please check the open issues first, and report one problem per issue. Ideas and
+requests go to [Discussions > Feature Requests](../../discussions/categories/feature-requests),
+where others can upvote them. What to have at hand for a bug report:
 
 - **The version**: under the menu's title (F1, or the controller's Back / Select), e.g.
-  "VERSION 1.1.2". Newer versions may already fix it: the menu offers updates at the top of its
+  "VERSION 1.1.3". Newer versions may already fix it: the menu offers updates at the top of its
   first page.
 - **What happened and where**: the area (or menu, cutscene, codec call) and the moment, whether
   it happens every time, and how to get there.
@@ -254,9 +262,12 @@ report one problem per issue. What to have at hand:
 
 - `src/recompiler`: finds the functions of `main.dol` and of the module (`shared/mgso.rel`,
   linked here at the addresses the game gives it) without symbols, and writes one C++ function
-  per PowerPC function.
+  per PowerPC function. It follows registers and stack slots through the whole program
+  (`flow.cpp`), so that the C++ keeps the game's registers in local variables and the compiler can
+  optimize them like any other code.
 - `src/runtime`: the console's hardware (CPU state, memory and the virtual memory the game pages
-  from ARAM, video, disc drive, controllers, memory card, audio DSP), rendering through
+  from ARAM, video, disc drive, controllers, memory card, audio DSP; on Linux the game's virtual
+  memory is mapped where the code reads it, so that a load is one instruction), rendering through
   [Aurora](https://github.com/encounter/aurora), the menu, save states, mods and the updater.
 
 Built on [Red Two](https://github.com/gminustwo/red_two), the Rogue Leader recompilation: its

@@ -1,0 +1,18 @@
+--- a/lib/gamepad.cpp
++++ b/lib/gamepad.cpp
+@@ -86,7 +86,14 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
+ 
+     controller.m_isGameCube = controller.m_vid == 0x057E && controller.m_pid == 0x0337;
+     const auto props = SDL_GetGamepadProperties(ctrl);
+-    controller.m_hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, true);
++#if defined(SDL_PLATFORM_ANDROID)
++    // SDL's Android driver sets this only for a controller with motors Android can drive and says nothing
++    // about the others: taken for a yes, their rumble went nowhere, and the device's own never stood in.
++    constexpr bool kRumbleUnlessSaid = false;
++#else
++    constexpr bool kRumbleUnlessSaid = true;
++#endif
++    controller.m_hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, kRumbleUnlessSaid);
+     controller.m_hasRgbLed = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
+     SDL_JoystickID instance = SDL_GetJoystickID(SDL_GetGamepadJoystick(ctrl));
+     Log.info("Added controller '{}' (instance {}, vid {:04x}, pid {:04x}, type {})",

@@ -6,7 +6,17 @@
 // module (shared/mgso.rel at 0x7F008000). We walk that page table on a TLB miss, keep the
 // referenced/changed bits the pager relies on, and deliver page faults to the game's own
 // handler (exception 2) exactly where the access happens.
+//
+// Where the host can map single 4 KiB pages (R2_FASTMEM: Linux on x86-64), recompiled code does not
+// look anything up: each translated page is also mapped (MEM1's memfd, at the frame's offset) at
+// g_base + its guest address, read-only until the game has written to it (the C bit). The rest of
+// the region stays inaccessible: the first access faults, SIGSEGV's handler does what a TLB miss
+// does here - the walk, or the game's own pager - and the access runs again. tlbie and a new page
+// table unmap. In play this game pages a few times a minute, in a load a few thousand times.
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include "runtime.h"
 
@@ -14,10 +24,9 @@ namespace rt {
 
 u8* g_vmRead[kVmLen >> 12];
 u8* g_vmWrite[kVmLen >> 12];
+int g_vmFaults = 0;
 
 namespace {
-// RT_VM_FASTMEM: what each page has at g_base + a (0 nothing, 1 read, 2 read and write)
-u8 s_hostProt[kVmLen >> 12];
 u32 s_sr[16];
 u32 s_sdr1 = 0;
 u64 s_faults = 0;
@@ -130,12 +139,26 @@ bool sdkVmStubInstalled() {
     return 0x300 + off == (stub & 0x01FFFFFFu);
 }
 
+// The pager runs on a stack of its own (kPagerStack): a page fault comes in the middle of a
+// recompiled function, whose stack pointer may be in a host register only. A fault in the pager
+// itself, or below it, takes the next piece.
+constexpr u32 kPagerPiece = 0x2000;
+u32 pagerStack(const Ctx& c) {
+    if (u32(g_vmFaults + 1) * kPagerPiece > kPagerStackSize) fatal("page fault at %08X inside %d others", c.dar, g_vmFaults);
+    const u32 sp = kPagerStack + kPagerStackSize - u32(g_vmFaults) * kPagerPiece - 0x20;
+    wr32(sp, 0);  // back chain (the pager's stack ends here)
+    return sp;
+}
+
 void pageFault(Ctx& c) {
     const u32 pager = pagerPtr() ? rd32(pagerPtr()) : 0;
     if (!pager) {
         static const u32 sdkHandler = gameSym("VMDsiHandler");
         if (sdkHandler && (c.dsisr & 0x40000000u) && sdkVmStubInstalled()) {
-            deliverExceptionTo(c, 2, c.curFn, sdkHandler, c.dar);
+            const u32 sp = pagerStack(c);
+            g_vmFaults++;
+            deliverExceptionTo(c, 2, c.curFn, sdkHandler, c.dar, sp);
+            g_vmFaults--;
             return;
         }
         deliverException(c, 2, c.curFn);  // not installed yet: the OS reports it
@@ -144,9 +167,10 @@ void pageFault(Ctx& c) {
     if (s_aramLog < 0) s_aramLog = getenv("R2_VM_SLOTS") ? atoi(getenv("R2_VM_SLOTS")) : 0;
     if (s_aramLog) noteNewPage(c);
     const Ctx saved = c;
-    const u32 sp = c.r[1] - kFrameSize;
+    const u32 sp = pagerStack(c) - kFrameSize;
+    g_vmFaults++;
     const u32 frame = sp + 8;
-    wr32(sp, c.r[1]);  // back chain
+    wr32(sp, sp + kFrameSize);  // back chain
     for (int i = 0; i < 32; i++) wr32(frame + 4 * i, c.r[i]);
     wr32(frame + 0x80, c.getcr());
     wr32(frame + 0x84, c.lr);
@@ -166,8 +190,69 @@ void pageFault(Ctx& c) {
     const u32 curFn = c.curFn;
     c = saved;
     c.curFn = curFn;
+    g_vmFaults--;
 }
+
+#if R2_FASTMEM
+// The mapped pages: 0 not mapped, 1 read-only, 2 writable; and the frame each shows
+u8 s_mapped[kVmLen >> 12];
+u32 s_mappedFrame[kVmLen >> 12];
+u32 s_mappedCount = 0;
+
+void mapPage(u32 idx, const u8* host, bool writable) {
+    void* at = g_base + kVmStart + (u64(idx) << 12);
+    const u64 off = u64(host - (g_base + 0x80000000u));
+    if (mmap(at, 0x1000, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED | MAP_FIXED, mem1Fd(), off_t(off)) == MAP_FAILED)
+        fatal("cannot map VM page %08X", kVmStart + (idx << 12));
+    if (!s_mapped[idx]) s_mappedCount++;
+    s_mapped[idx] = writable ? 2 : 1;
+    s_mappedFrame[idx] = u32(off);
+}
+void unmapPages(u32 idx, u32 count) {
+    if (mmap(g_base + kVmStart + (u64(idx) << 12), u64(count) << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
+        MAP_FAILED)
+        fatal("cannot unmap VM page %08X", kVmStart + (idx << 12));
+}
+
+// Does the page table still say what a mapping shows, with the bits an access would set already
+// set? Then a fresh translation would map the same page again (tlbie).
+bool mappingHolds(u32 idx) {
+    const Walk w = walk(kVmStart + (idx << 12));
+    if (!w.found || (w.w1 & 0x1FFFF000u) != s_mappedFrame[idx]) return false;
+    return (w.w1 & 0x100) && (s_mapped[idx] != 2 || ((w.w1 & 0x80) && ppAllows(s_sr[7], w.w1 & 3, true)));
+}
+#endif
 }  // namespace
+
+#if R2_FASTMEM
+void vmFault(u32 a, bool write) {
+    const u32 idx = (a - kVmStart) >> 12;
+    const u8* host = vmMiss(a, write);
+    mapPage(idx, host, g_vmWrite[idx] != nullptr);
+}
+
+// R2_VM_CHECK=1 (tests): every mapping against the page table, once a retrace
+void vmCheckMappings() {
+    static const bool on = envFlag("R2_VM_CHECK");
+    if (!on || g_vmFaults) return;
+    static u64 checks = 0, bad = 0;
+    for (u32 i = 0; i < (kVmLen >> 12); i++) {
+        if (!s_mapped[i]) continue;
+        const Walk w = walk(kVmStart + (i << 12));
+        checks++;
+        if (w.found && (w.w1 & 0x1FFFF000u) == s_mappedFrame[i] && (s_mapped[i] != 2 || (w.w1 & 0x80))) continue;
+        if (bad++ < 20)
+            logf("vm", "check: page %08X is mapped (%d) to frame %08X, the page table has %08X%s", kVmStart + (i << 12), int(s_mapped[i]),
+                 s_mappedFrame[i], w.w1, w.found ? "" : " (none)");
+    }
+    static u32 n = 0;
+    if (++n % 600 == 0)
+        logf("vm", "check: %llu mappings compared, %llu wrong; %u mapped now, %llu page faults", (unsigned long long)checks, (unsigned long long)bad,
+             s_mappedCount, (unsigned long long)s_faults);
+}
+#else
+void vmCheckMappings() {}
+#endif
 
 // R2_VM_SLOTS: the pager's slots by state and, for slots holding a page, by 1 MiB of the VM
 // (0x7F0..0x7FF), with the 64 KiB regions that changed since the last report.
@@ -198,9 +283,12 @@ void vmAramReport() {
 void vmFlushAll() {
     memset(g_vmRead, 0, sizeof g_vmRead);
     memset(g_vmWrite, 0, sizeof g_vmWrite);
-#if RT_VM_FASTMEM
-    vmHostUnmapAll();
-    memset(s_hostProt, 0, sizeof s_hostProt);
+#if R2_FASTMEM
+    if (s_mappedCount) {
+        unmapPages(0, kVmLen >> 12);
+        memset(s_mapped, 0, sizeof s_mapped);
+        s_mappedCount = 0;
+    }
 #endif
 }
 
@@ -222,16 +310,19 @@ u32 mfsr(Ctx&, u32 n) { return s_sr[n & 15]; }
 // SDK's VM library relies on that: its invalidate (0x800492CC) keeps only those bits
 // (rlwinm 14,19) and its flush-all walks 0x0000-0x3F000. So every VM page whose EA bits 12-17
 // match leaves our TLB (128 of the region's 8,192 pages); a full address (Factor 5's GSYS VM)
-// drops its own page with them.
+// drops its own page with them. A mapped page (R2_FASTMEM) whose translation still holds stays
+// mapped: dropping it would only fault it in again, at a few microseconds each, up to 128 of them
+// for every page the pager takes away. (The library clears a page's entry before its tlbie.)
 void tlbie(Ctx&, u32 ea) {
     const u32 cls = (ea >> 12) & 0x3F;
     for (u32 i = (cls - (kVmStart >> 12)) & 0x3F; i < (kVmLen >> 12); i += 64) {
         g_vmRead[i] = nullptr;
         g_vmWrite[i] = nullptr;
-#if RT_VM_FASTMEM
-        if (s_hostProt[i]) {
-            vmHostMap(kVmStart + (i << 12), 0, 0);
-            s_hostProt[i] = 0;
+#if R2_FASTMEM
+        if (s_mapped[i] && !mappingHolds(i)) {
+            unmapPages(i, 1);
+            s_mapped[i] = 0;
+            s_mappedCount--;
         }
 #endif
     }
@@ -280,6 +371,9 @@ u8* vmMiss(u32 a, bool write) {
             s_rwLo = u32(strtoul(s, &end, 16));
             s_rwHi = s_rwLo + (*end == ',' ? u32(strtoul(end + 1, nullptr, 16)) : 4);
             logf("rwatch", "watching reads of %08X-%08X", s_rwLo, s_rwHi);
+#if R2_FASTMEM
+            logf("rwatch", "this build maps the VM region directly: only the runtime's own reads are seen (configure with -DR2_FASTMEM=OFF)");
+#endif
         }
         return true;
     }();
@@ -300,14 +394,6 @@ u8* vmMiss(u32 a, bool write) {
                 g_vmRead[idx] = rwatchPage(a) ? nullptr : host;
                 // writes go straight through once C is set and the page is writable
                 g_vmWrite[idx] = ((w1 & 0x80) && ppAllows(s_sr[a >> 28], pp, true)) ? host : nullptr;
-#if RT_VM_FASTMEM
-                // (R2_RWATCH sees only the first read of a page here: it is mapped for the rest)
-                const u8 prot = g_vmWrite[idx] ? 2 : 1;
-                if (s_hostProt[idx] != prot) {
-                    vmHostMap(a, frame, prot);
-                    s_hostProt[idx] = prot;
-                }
-#endif
                 return host;
             }
             dsisr = 0x08000000u | 0x02000000u;  // protection violation on a store
@@ -324,15 +410,6 @@ u8* vmMiss(u32 a, bool write) {
     }
     fatal("the page fault handler did not map %08X (%s)", a, write ? "write" : "read");
 }
-
-#if RT_VM_FASTMEM
-// memory.cpp's SIGSEGV handler: an access at g_base + a in the VM region faulted. A fault on a
-// page mapped for reading is a write whatever the platform said (no loop if it could not tell).
-void vmFault(u32 a, bool write) {
-    if (s_hostProt[(a - kVmStart) >> 12]) write = true;
-    vmMiss(a, write);
-}
-#endif
 
 u32 rdSplit(u32 a, int n) {
     u32 v = 0;

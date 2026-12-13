@@ -58,6 +58,7 @@
 #endif
 
 #include "../hotkeys.h"
+#include "../hw/gx_fifo.h"  // (padState: the input display)
 #include "../hw/musyx_dsp.h"
 #include "../file_mods.h"
 #include "../mods.h"
@@ -1383,6 +1384,8 @@ void saveSyncSection() {
 
 void setOpen(bool open);  // (below)
 
+bool placeRow(const char* text, int& v, const char* help);  // (below)
+
 void pageGame(settings::Settings& s) {
     if (discBrowserShown()) {
         pageBrowse(s);
@@ -1541,6 +1544,10 @@ void pageGame(settings::Settings& s) {
                   "Crawling into a vent or under a wall, the game darkens the first-person view toward the edges of "
                   "the screen with a soft dark ring. Off: the ring is removed and the view stays clear."))
         s_changed = true;
+    if (placeRow("In-game time", s.gameTime,
+                 "The game's own play time while you play: the one its saves and the results screen show, "
+                 "standing still where the game does not count. For speedruns; choose where it sits."))
+        s_changed = true;
     // Psycho Mantis (hle_game.cpp hle_MantisReadCard; input.cpp: the port)
     {
         const bool sel = rowBegin("Controller port",
@@ -1595,6 +1602,10 @@ void pageGame(settings::Settings& s) {
                   "The game starts on the title screen: the logos and the intro movie are skipped. The memory card "
                   "check still asks if your card needs it. (Start skips cutscenes in the game itself.)"))
         s_changed = true;
+    if (toggleRow("Skip credits", s.skipCredits,
+                  "At the end of the game the staff roll (over five minutes, and Start does not skip it) ends at "
+                  "once: the game goes straight on to the scenes after it and the results."))
+        s_changed = true;
     {
         const bool sel = rowBegin("Letterbox",
                                   "The black bars of cutscenes and the game's event cameras. Remove: they are left out and "
@@ -1610,6 +1621,103 @@ void pageGame(settings::Settings& s) {
             s_changed = true;
         }
     }
+}
+
+// --- speedrun displays (issue #64) ----------------------------------------------------------------------
+// The game's own play time and the controls as the game gets them, each at a place the player picks,
+// over the game (not over this menu). Both in one place stack; at the top left they start under the
+// frame rate. Drawn small, in the screen's margin: at 4:3 the game's own HUD starts ~6% in.
+// The controls: the GameCube controller the game reads (after the layout, the keyboard, the dead
+// zones), whatever the player holds.
+void inputDisplay(ImDrawList* dl, ImVec2 o, float ui) {
+    const PadState& p = padState(std::clamp(settings::get().controllerPort, 1, 4) - 1);
+    const auto at = [&](float x, float y) { return ImVec2(o.x + x * ui, o.y + y * ui); };
+    panel(dl, o, at(236.f, 92.f), 6.f * ui, IM_COL32(5, 16, 10, 170), IM_COL32(2, 7, 4, 190), alpha(kGold, 140), 1.f);
+    const auto stick = [&](float cx, float cy, float r, u8 sx, u8 sy, ImU32 col) {
+        // (what the game reads: 0x80 centered, at most ~100 either way)
+        const float fx = std::clamp(float(int(sx) - 128) / 100.f, -1.f, 1.f), fy = std::clamp(float(int(sy) - 128) / 100.f, -1.f, 1.f);
+        const float len = std::max(1.f, std::hypot(fx, fy));
+        const ImVec2 c = at(cx, cy), d(c.x + fx / len * r * ui, c.y - fy / len * r * ui);
+        dl->AddCircle(c, r * ui, alpha(col, 150), 32, 1.5f * ui);
+        dl->AddLine(c, d, alpha(col, 200), 2.f * ui);
+        dl->AddCircleFilled(d, r * 0.36f * ui, col, 20);
+    };
+    const auto letter = [&](float cx, float cy, float r, const char* t, bool on, bool round) {
+        const ImVec2 c = at(cx, cy);
+        const float hw = (round ? r : r * 1.5f) * ui, hh = r * ui;
+        const ImVec2 a(c.x - hw, c.y - hh), b(c.x + hw, c.y + hh);
+        if (on) dl->AddRectFilled(a, b, kGold, hh);
+        dl->AddRect(a, b, alpha(kGold, on ? 255 : 110), hh, 0, 1.5f * ui);
+        const float px = r * 1.45f * ui;
+        const ImVec2 ts = (s_font ? s_font : ImGui::GetFont())->CalcTextSizeA(px, FLT_MAX, 0.f, t);
+        drawText(dl, s_font, px, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), on ? IM_COL32(4, 14, 8, 255) : alpha(kText, 170), t);
+    };
+    const auto trigger = [&](float x, const char* t, u8 v, bool click) {  // the pull fills the bar, the click lights its frame
+        const ImVec2 a = at(x, 8.f), b = at(x + 62.f, 18.f);
+        if (v > 4) dl->AddRectFilled(a, ImVec2(a.x + (b.x - a.x) * std::min(1.f, float(v) / 200.f), b.y), alpha(kGold, 190), 3.f * ui);
+        dl->AddRect(a, b, alpha(click ? kAmber : kGold, click ? 255 : 110), 3.f * ui, 0, (click ? 2.5f : 1.5f) * ui);
+        drawText(dl, s_font, 12.f * ui, at(x + 66.f, 6.f), click ? kAmber : alpha(kText, 170), t);
+    };
+    const u16 b = p.connected ? p.buttons : u16(0);
+    trigger(10.f, "L", p.triggerL, b & 0x0040);
+    trigger(148.f, "R", p.triggerR, b & 0x0020);
+    stick(32.f, 55.f, 22.f, p.stickX, p.stickY, kGold);
+    stick(124.f, 64.f, 15.f, p.substickX, p.substickY, kAmber);
+    // the D-pad
+    const auto arm = [&](float x0, float y0, float x1, float y1, bool on) {
+        if (on) dl->AddRectFilled(at(x0, y0), at(x1, y1), kGold);
+        dl->AddRect(at(x0, y0), at(x1, y1), alpha(kGold, on ? 255 : 110), 0.f, 0, 1.5f * ui);
+    };
+    arm(74.f, 44.f, 82.f, 54.f, b & 0x0008);
+    arm(74.f, 62.f, 82.f, 72.f, b & 0x0004);
+    arm(64.f, 54.f, 74.f, 62.f, b & 0x0001);
+    arm(82.f, 54.f, 92.f, 62.f, b & 0x0002);
+    letter(118.f, 33.f, 8.f, "ST", b & 0x1000, false);
+    letter(186.f, 56.f, 13.f, "A", b & 0x0100, true);
+    letter(162.f, 72.f, 9.f, "B", b & 0x0200, true);
+    letter(213.f, 52.f, 9.f, "X", b & 0x0400, true);
+    letter(178.f, 31.f, 9.f, "Y", b & 0x0800, true);
+    letter(214.f, 29.f, 7.f, "Z", b & 0x0010, false);
+}
+
+// Returns the height taken at the top right (the achievement pop-ups start under it).
+float speedrunOverlays(ImDrawList* fg, const settings::Settings& s, float ui, ImVec2 size) {
+    float used[settings::kOverlayPlaceCount] = {};
+    if (s_open || s_launcher || cinematicSkip()) return 0.f;
+    if (s.showFps) used[3] = 34.f * ui;
+    const float mx = 8.f * ui, my = 7.f * ui;
+    const auto place = [&](int where, float w, float h) {
+        const bool top = where <= 3, center = where == 2 || where == 5, right = where == 1 || where == 6;
+        const ImVec2 at(center ? (size.x - w) * 0.5f : right ? size.x - mx - w : mx,
+                        top ? my + used[where] : size.y - my - used[where] - h);
+        used[where] += h + 6.f * ui;
+        return at;
+    };
+    if (const int t = s.gameTime ? gamePlaySeconds() : -1; t >= 0) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+        const float px = 20.f * ui, track = 2.f * ui;
+        // (as wide as its widest digits: it does not jitter as they change)
+        const float w = textWidth(s_font, px, t >= 36000 ? "00:00:00" : "0:00:00", track) + 18.f * ui, h = px + 10.f * ui;
+        const ImVec2 a = place(std::clamp(s.gameTime, 1, settings::kOverlayPlaceCount - 1), w, h);
+        panel(fg, a, ImVec2(a.x + w, a.y + h), 6.f * ui, IM_COL32(5, 16, 10, 170), IM_COL32(2, 7, 4, 190), alpha(kGold, 140), 1.f);
+        drawText(fg, s_font, px, ImVec2(a.x + 9.f * ui, a.y + 5.f * ui), kGold, buf, track);
+    }
+    if (s.inputDisplay)
+        inputDisplay(fg, place(std::clamp(s.inputDisplay, 1, settings::kOverlayPlaceCount - 1), 236.f * ui, 92.f * ui), ui);
+    return used[1];
+}
+
+// Off or a place on the screen (settings::kOverlayPlaceNames)
+bool placeRow(const char* text, int& v, const char* help) {
+    static const char* const kNames[] = {"OFF", "TOP RIGHT", "TOP CENTER", "TOP LEFT", "BOTTOM LEFT", "BOTTOM CENTER", "BOTTOM RIGHT"};
+    static_assert(std::size(kNames) == settings::kOverlayPlaceCount);
+    const bool sel = rowBegin(text, help);
+    const int cur = std::clamp(v, 0, settings::kOverlayPlaceCount - 1);
+    const int next = choiceStep(cur, settings::kOverlayPlaceCount, selector(text, kNames[cur], cur > 0, cur < settings::kOverlayPlaceCount - 1, sel), sel);
+    if (next == cur) return false;
+    v = next;
+    return true;
 }
 
 // --- HDR (Aurora patch 0060) -----------------------------------------------------------------------
@@ -3443,6 +3551,14 @@ void pageControls() {
         s_changed = true;
         input::previewRumble();
     }
+    if (const int where = input::vibrationDevice(); where >= 0) {  // (Android, both have motors)
+        const bool sel = rowBegin("Vibrate", "What shakes: the controller, or the phone or tablet itself.");
+        const int next = choiceStep(where, 2, selector("vibdev", where ? "THIS DEVICE" : "CONTROLLER", where > 0, where < 1, sel), sel);
+        if (next != where) {
+            input::setVibrationDevice(next);
+            input::previewRumble();
+        }
+    }
     heading("ON-SCREEN BUTTONS");
     {
         settings::Settings& st = settings::get();
@@ -3461,6 +3577,10 @@ void pageControls() {
             buttonIconsUpdate();
         }
     }
+    if (placeRow("Input display", settings::get().inputDisplay,
+                 "The controls drawn over the game as it gets them, on a GameCube controller: both sticks, the "
+                 "D-pad, the triggers and every button, whichever controller or keyboard you play with."))
+        s_changed = true;
     heading("GYRO AIMING");
     {
         settings::Settings& st = settings::get();
@@ -4623,6 +4743,7 @@ void menuDraw() {
               IM_COL32(5, 16, 10, 170), IM_COL32(2, 7, 4, 190), alpha(kGold, 140), 1.f);
         drawText(fg, s_font, px, at, kGold, buf, 2.f * ui);
     }
+    const float popupTop = speedrunOverlays(fg, s, ui, io.DisplaySize);
     // save state messages: 2.5 s at the top (or as long as asked), fading out over the last half second
     if (!s_toast.empty()) {
         const double age = double(now - s_toastTb) / double(kTbClock);
@@ -4648,7 +4769,7 @@ void menuDraw() {
         auto& list = ra::popups();
         const double secs = double(now) / double(kTbClock);
         constexpr double kShow = 5.0;
-        float y = 18.f * ui;
+        float y = 18.f * ui + popupTop;
         int shown = 0;
         for (auto it = list.begin(); it != list.end() && shown < 3; shown++) {
             if (it->shownAt < 0) it->shownAt = secs;

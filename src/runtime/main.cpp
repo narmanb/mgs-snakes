@@ -467,6 +467,9 @@ void printHostStack(FILE* f, int skip) {
 // A crash outside guest memory (memory.cpp's SIGSEGV handler passes those on), SIGILL, SIGFPE.
 void hostCrash(int sig, void* info, void* uc) {
     (void)uc;
+    static volatile sig_atomic_t reporting = 0;  // (a crash in here: end, not again)
+    if (reporting) _exit(3);
+    reporting = 1;
     const siginfo_t* si = static_cast<const siginfo_t*>(info);
     fprintf(stderr, "\nFATAL: host signal %d (%s) at address %p\n", sig, strsignal(sig), si ? si->si_addr : nullptr);
     printHostStack(stderr, 0);
@@ -1586,6 +1589,7 @@ int main(int argc, char** argv) {
         const RegionCode* r = findRegion(id);
         if (!r) fatal("this disc (game ID %s) is not a release of The Twin Snakes this build was made with (%s)", id, regionList().c_str());
         selectRegion(r);
+        debugRegionChosen();
         logf("disc", "release: %s (%s)", regionName(id), id);
         if (settings::palTiming()) {
             viSetRate(settings::appliedFps(settings::get().fps));
