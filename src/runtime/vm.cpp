@@ -16,6 +16,8 @@ u8* g_vmRead[kVmLen >> 12];
 u8* g_vmWrite[kVmLen >> 12];
 
 namespace {
+// RT_VM_FASTMEM: what each page has at g_base + a (0 nothing, 1 read, 2 read and write)
+u8 s_hostProt[kVmLen >> 12];
 u32 s_sr[16];
 u32 s_sdr1 = 0;
 u64 s_faults = 0;
@@ -196,6 +198,10 @@ void vmAramReport() {
 void vmFlushAll() {
     memset(g_vmRead, 0, sizeof g_vmRead);
     memset(g_vmWrite, 0, sizeof g_vmWrite);
+#if RT_VM_FASTMEM
+    vmHostUnmapAll();
+    memset(s_hostProt, 0, sizeof s_hostProt);
+#endif
 }
 
 void vmSetSdr1(u32 v) {
@@ -222,6 +228,12 @@ void tlbie(Ctx&, u32 ea) {
     for (u32 i = (cls - (kVmStart >> 12)) & 0x3F; i < (kVmLen >> 12); i += 64) {
         g_vmRead[i] = nullptr;
         g_vmWrite[i] = nullptr;
+#if RT_VM_FASTMEM
+        if (s_hostProt[i]) {
+            vmHostMap(kVmStart + (i << 12), 0, 0);
+            s_hostProt[i] = 0;
+        }
+#endif
     }
 }
 
@@ -288,6 +300,14 @@ u8* vmMiss(u32 a, bool write) {
                 g_vmRead[idx] = rwatchPage(a) ? nullptr : host;
                 // writes go straight through once C is set and the page is writable
                 g_vmWrite[idx] = ((w1 & 0x80) && ppAllows(s_sr[a >> 28], pp, true)) ? host : nullptr;
+#if RT_VM_FASTMEM
+                // (R2_RWATCH sees only the first read of a page here: it is mapped for the rest)
+                const u8 prot = g_vmWrite[idx] ? 2 : 1;
+                if (s_hostProt[idx] != prot) {
+                    vmHostMap(a, frame, prot);
+                    s_hostProt[idx] = prot;
+                }
+#endif
                 return host;
             }
             dsisr = 0x08000000u | 0x02000000u;  // protection violation on a store
@@ -304,6 +324,15 @@ u8* vmMiss(u32 a, bool write) {
     }
     fatal("the page fault handler did not map %08X (%s)", a, write ? "write" : "read");
 }
+
+#if RT_VM_FASTMEM
+// memory.cpp's SIGSEGV handler: an access at g_base + a in the VM region faulted. A fault on a
+// page mapped for reading is a write whatever the platform said (no loop if it could not tell).
+void vmFault(u32 a, bool write) {
+    if (s_hostProt[(a - kVmStart) >> 12]) write = true;
+    vmMiss(a, write);
+}
+#endif
 
 u32 rdSplit(u32 a, int n) {
     u32 v = 0;

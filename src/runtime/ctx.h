@@ -3,8 +3,12 @@
 // Memory model: one host reservation `g_base` covers the guest's 4 GiB effective address
 // space; a guest address `a` lives at g_base + a, except:
 //   0x7E000000-0x7FFFFFFF  VM region. The game pages its code and data in from ARAM with
-//                          its own hashed page table; accesses are translated through a
-//                          software TLB (vm.cpp) and page faults go to the game's DSI handler.
+//                          its own hashed page table (vm.cpp); page faults go to the game's DSI
+//                          handler. Linux and Android (RT_VM_FASTMEM): each page the game maps
+//                          is mapped at g_base + a onto its MEM1 frame, so an access is a plain
+//                          one; a page not mapped yet faults into vm.cpp (the host's SIGSEGV),
+//                          which maps it and the access runs again. Windows and macOS (16 KiB
+//                          pages on Apple silicon): a software TLB.
 //   0x80000000-0x817FFFFF  MEM1 (cached view)
 //   0xC0000000-0xC17FFFFF  MEM1 again (uncached view, same pages)
 //   0xC8000000-0xDFFFFFFF  EFB and hardware registers: routed to ioRead/ioWrite
@@ -43,6 +47,14 @@ void watchStore(u32 a, u32 v, int size);
 void watchHost(u32 phys, u32 len, const char* who);  // DMA/HLE writes (call after writing)
 
 inline bool isIo(u32 a) { return a - 0xC8000000u < 0x18000000u; }
+
+// Recompiled code reads and writes the VM region at g_base + a like the rest of memory (the
+// software TLB cost about 20 instructions and 5 branches an access, in every function).
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define RT_VM_FASTMEM 1
+#else
+#define RT_VM_FASTMEM 0
+#endif
 u32 ioRead(u32 a, int size);
 void ioWrite(u32 a, u32 v, int size);
 
@@ -63,8 +75,13 @@ inline u8* vmw(u32 a) {
     return p + (a & 0xFFF);
 }
 // host pointer for an access of n bytes that does not cross a 4 KiB page
+#if RT_VM_FASTMEM
+inline u8* hpr(u32 a) { return g_base + a; }  // (a VM page not mapped yet faults in vm.cpp)
+inline u8* hpw(u32 a) { return g_base + a; }
+#else
 inline u8* hpr(u32 a) { return isVm(a) ? vmr(a) : g_base + a; }
 inline u8* hpw(u32 a) { return isVm(a) ? vmw(a) : g_base + a; }
+#endif
 inline bool crossesPage(u32 a, u32 n) { return ((a & 0xFFF) + n) > 0x1000; }
 u32 rdSplit(u32 a, int n);   // VM access crossing a page: byte by byte
 void wrSplit(u32 a, u32 v, int n);
@@ -77,14 +94,14 @@ inline u32 rd8(u32 a) {
 }
 inline u32 rd16(u32 a) {
     if (isIo(a)) [[unlikely]] return ioRead(a, 2);
-    if (isVm(a) && crossesPage(a, 2)) [[unlikely]] return rdSplit(a, 2);
+    if (!RT_VM_FASTMEM && isVm(a) && crossesPage(a, 2)) [[unlikely]] return rdSplit(a, 2);
     u16 v;
     memcpy(&v, hpr(a), 2);
     return __builtin_bswap16(v);
 }
 inline u32 rd32(u32 a) {
     if (isIo(a)) [[unlikely]] return ioRead(a, 4);
-    if (isVm(a) && crossesPage(a, 4)) [[unlikely]] return rdSplit(a, 4);
+    if (!RT_VM_FASTMEM && isVm(a) && crossesPage(a, 4)) [[unlikely]] return rdSplit(a, 4);
     u32 v;
     memcpy(&v, hpr(a), 4);
     return __builtin_bswap32(v);
@@ -98,14 +115,14 @@ inline void wr8(u32 a, u32 v) {
 inline void wr16(u32 a, u32 v) {
     if (g_watch) [[unlikely]] watchStore(a, v, 2);
     if (isIo(a)) [[unlikely]] return ioWrite(a, v & 0xFFFF, 2);
-    if (isVm(a) && crossesPage(a, 2)) [[unlikely]] return wrSplit(a, v, 2);
+    if (!RT_VM_FASTMEM && isVm(a) && crossesPage(a, 2)) [[unlikely]] return wrSplit(a, v, 2);
     u16 s = __builtin_bswap16(u16(v));
     memcpy(hpw(a), &s, 2);
 }
 inline void wr32(u32 a, u32 v) {
     if (g_watch) [[unlikely]] watchStore(a, v, 4);
     if (isIo(a)) [[unlikely]] return ioWrite(a, v, 4);
-    if (isVm(a) && crossesPage(a, 4)) [[unlikely]] return wrSplit(a, v, 4);
+    if (!RT_VM_FASTMEM && isVm(a) && crossesPage(a, 4)) [[unlikely]] return wrSplit(a, v, 4);
     v = __builtin_bswap32(v);
     memcpy(hpw(a), &v, 4);
 }

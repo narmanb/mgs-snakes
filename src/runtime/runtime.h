@@ -55,6 +55,11 @@ void gameTextNoteTexture(u32 fmt, u32 w, u32 h, const u8* data, u32 bytes);
 
 // --- VM region (vm.cpp) ---------------------------------------------------------------
 void vmFlushAll();
+// RT_VM_FASTMEM (memory.cpp): a VM page at g_base + ea onto MEM1 frame phys (prot: 0 none, 1 read,
+// 2 read and write); the whole VM region unmapped
+void vmHostMap(u32 ea, u32 phys, int prot);
+void vmHostUnmapAll();
+void vmFault(u32 a, bool write);  // vm.cpp: the handler's side
 void vmSetSdr1(u32 v);
 void vmAramReport();  // R2_VM_SLOTS: the game's ARAM swap slots
 // a VM address's host byte without running the game's pager (null: the page is not in memory);

@@ -34,6 +34,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <string>
 
 #include <xxhash.h>
@@ -161,6 +162,14 @@ static bool onGuestFault(u64 host, bool write, const void* at) {
     if (!g_base || host < b || host >= b + 0x100000000ull) return false;
     const u32 guest = u32(host - b);
     if (pastMem1(guest) && commitPastMem1(guest, write)) return true;
+#if RT_VM_FASTMEM
+    // a VM page the TLB has not mapped (or mapped read-only): walk the game's page table, page
+    // faults to its handler, map the page; the access then runs again
+    if (isVm(guest) && onGuestThread()) {
+        vmFault(guest, write);
+        return true;
+    }
+#endif
     // Another host thread (Aurora's GX worker reading vertex arrays and textures, audio):
     // the guest's registers say nothing about it, its own call stack does.
     if (!onGuestThread()) {
@@ -301,6 +310,13 @@ bool memInit() {
     s_mem1 = memfd_create("mgs_snakes_mem1", 0);
     if (s_mem1 < 0 || ftruncate(s_mem1, kMem1Mapped) != 0) return false;
 #endif
+#if RT_VM_FASTMEM
+    // the VM region's 4 KiB pages are mapped one by one (16 KiB-page kernels cannot)
+    if (const long page = sysconf(_SC_PAGESIZE); page != 0x1000) {
+        logf("mem", "this system's memory pages are %ld bytes; the game needs 4 KiB pages", page);
+        return false;
+    }
+#endif
     u8* base = reserve(kFixedGuestBase, 0x100000000ull);
     if (!base) return false;
     for (u32 at : {0x80000000u, 0xC0000000u})
@@ -320,7 +336,8 @@ bool memInit() {
     s_haveGuestThread = true;
     struct sigaction sa{};
     sa.sa_sigaction = onSegv;
-    sa.sa_flags = SA_SIGINFO;
+    // SA_NODEFER: a VM page fault runs the game's pager, whose own accesses may fault too
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS, &sa, nullptr);
@@ -329,6 +346,30 @@ bool memInit() {
 #endif
 
 u8* fiberStackRegion() { return s_stacks; }
+
+#if RT_VM_FASTMEM
+// The VM region's pages: each one the game's page table maps is MEM1's frame mapped again at its
+// virtual address (as 0xC0000000 maps all of MEM1 again), read-only until the page's changed bit
+// is set; the rest of the region has no access, and an access there faults into vm.cpp.
+void vmHostMap(u32 ea, u32 phys, int prot) {
+    u8* at = g_base + (ea & ~0xFFFu);
+    if (prot == 0) {
+        if (mprotect(at, 0x1000, PROT_NONE) != 0) fatal("VM page %08X: mprotect failed (errno %d)", ea & ~0xFFFu, errno);
+        return;
+    }
+    const int p = prot == 2 ? PROT_READ | PROT_WRITE : PROT_READ;
+    if (mmap(at, 0x1000, p, MAP_SHARED | MAP_FIXED, s_mem1, off_t(phys & 0x3FFFF000u)) == MAP_FAILED)
+        fatal("VM page %08X onto frame %08X: mmap failed (errno %d)", ea & ~0xFFFu, phys & 0x3FFFF000u, errno);
+}
+void vmHostUnmapAll() {
+    if (!g_base) return;
+    if (mmap(g_base + kVmStart, kVmLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        fatal("VM region: mmap failed (errno %d)", errno);
+}
+#else
+void vmHostMap(u32, u32, int) {}
+void vmHostUnmapAll() {}
+#endif
 
 u8* physPtr(u32 phys, u32 len) {
     phys &= 0x3FFFFFFF;
