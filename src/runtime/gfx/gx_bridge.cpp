@@ -2432,7 +2432,10 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
     cfg.gxProcessingMode = s_gxThread ? GX_PROCESSING_THREAD : GX_PROCESSING_INLINE;
     cfg.mem1Size = 0;
     cfg.mem2Size = 0;
-    if (envFlag("R2_HEADLESS")) cfg.surface.type = AURORA_SURFACE_HEADLESS;
+    if (envFlag("R2_HEADLESS")) {
+        cfg.surface.type = AURORA_SURFACE_HEADLESS;
+        cfg.allowCpuAdapter = true;  // (a machine without a GPU: a software Vulkan such as llvmpipe)
+    }
     cfg.startFullscreen = settings::fullscreenNow();
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--fullscreen")) cfg.startFullscreen = settings::get().fullscreen = true;
@@ -2518,6 +2521,7 @@ static void scriptedResize() {
     list.erase(list.begin());
 }
 
+static void scriptedShots();
 void vblank() {
     s_vblanks++;
     if (!s_enabled) return;
@@ -2527,6 +2531,7 @@ void vblank() {
     // Keep the window responsive (and closable) while the game is not presenting: loading
     // screens, or a frame that never ends. Polling only reads SDL events, so it is safe mid-frame.
     if (tbNow() - s_lastPollTb > kTbClock / 10) pollEvents();
+    scriptedShots();
 }
 
 u64 frames() { return s_frames; }
@@ -2586,6 +2591,66 @@ static void captureCodecPicture(const u8* pixels, u32 pitch, u32 width, u32 heig
             out[3] = 255;
         }
     }
+}
+
+// R2_SHOT_AT="<seconds>,<seconds>,..." (automated runs: to see where a scripted route got to):
+// the frame the VI shows then, as shot_<seconds>.png in R2_LOG_DIR (or the working folder).
+static void scriptedShots() {
+    static std::vector<double> at = [] {
+        std::vector<double> v;
+        for (const char* s = getenv("R2_SHOT_AT"); s && *s;) {
+            char* end;
+            v.push_back(strtod(s, &end));
+            if (end == s) break;
+            s = end;
+            while (*s == ',') s++;
+        }
+        return v;
+    }();
+    if (at.empty() || !s_inFrame) return;
+    static const u64 start = tbNow();
+    const double t = double(tbNow() - start) / double(kTbClock);
+    if (t < at.front()) return;
+    const double when = at.front();
+    at.erase(at.begin());
+    const u32 addr = viFrontBuffer();
+    if (!addr) return;
+    fifo::drain();
+    const auto xfb = aurora::gfx::detail::xfb_at(addr & 0x3FFFFFFF);
+    if (!xfb.texture) return;
+    aurora::gfx::synchronize();
+    using namespace aurora::webgpu;
+    const u32 pitch = (xfb.size.width * 4 + 255) & ~255u;
+    const size_t bytes = size_t(pitch) * xfb.size.height;
+    const wgpu::BufferDescriptor desc{.label = "R2_SHOT_AT", .usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead,
+                                      .size = bytes};
+    auto buffer = g_device.CreateBuffer(&desc);
+    auto encoder = g_device.CreateCommandEncoder();
+    const wgpu::TexelCopyTextureInfo src{.texture = xfb.texture};
+    const wgpu::TexelCopyBufferInfo dst{.layout = {.bytesPerRow = pitch}, .buffer = buffer};
+    encoder.CopyTextureToBuffer(&src, &dst, &xfb.size);
+    auto commands = encoder.Finish();
+    g_queue.Submit(1, &commands);
+    const auto future = buffer.MapAsync(wgpu::MapMode::Read, 0, bytes, wgpu::CallbackMode::WaitAnyOnly,
+                                        [](wgpu::MapAsyncStatus, wgpu::StringView) {});
+    while (g_instance.WaitAny(future, 100'000'000) == wgpu::WaitStatus::TimedOut) {}
+    if (buffer.GetMapState() != wgpu::BufferMapState::Mapped) return;
+    const auto* px = static_cast<const u8*>(buffer.GetConstMappedRange());
+    const bool bgra = xfb.format == wgpu::TextureFormat::BGRA8Unorm;
+    std::vector<u8> rgba(size_t(xfb.size.width) * xfb.size.height * 4);
+    for (u32 y = 0; y < xfb.size.height; y++)
+        for (u32 x = 0; x < xfb.size.width; x++) {
+            const u8* p = px + size_t(y) * pitch + x * 4;
+            u8* o = &rgba[(size_t(y) * xfb.size.width + x) * 4];
+            o[0] = p[bgra ? 2 : 0], o[1] = p[1], o[2] = p[bgra ? 0 : 2], o[3] = 255;
+        }
+    buffer.Unmap();
+    const char* dir = getenv("R2_LOG_DIR");
+    char name[64];
+    snprintf(name, sizeof name, "shot_%05.1f.png", when);
+    const std::string path = (dir && *dir ? std::string(dir) + "/" : std::string()) + name;
+    texdump::writePng(path, xfb.size.width, xfb.size.height, rgba.data());
+    logf("gfx", "R2_SHOT_AT: %s (%ux%u)", path.c_str(), xfb.size.width, xfb.size.height);
 }
 
 // Guest XFB memory stores native-resolution Y0 Cb Y1 Cr pairs.

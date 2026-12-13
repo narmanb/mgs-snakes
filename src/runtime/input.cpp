@@ -766,8 +766,9 @@ bool layoutTest() {
 
 // R2_PAD_SCRIPT="<seconds>:<button>[*<seconds held>],..." (automated runs): port 1's controller
 // buttons by position from the first entry's time on (counted from the first poll), no controller
-// read - south, east, west, north, start (Menu), rb, lb, l3, r3, view (a tap: the codec, as gfx/menu.cpp sends
-// it), pad (no button: a controller connected from then); held 0.2 s unless given.
+// read - south, east, west, north, start (Menu), rb, lb, l3, r3, up, down, left, right (the D-pad), view
+// (a tap: the codec, as gfx/menu.cpp sends it), pad (no button: a controller connected from then);
+// held 0.2 s unless given.
 struct PhysPress {
     double at, len;
     u32 bits;  // 0: View
@@ -783,7 +784,9 @@ bool padScript() {
             u32 bits;
         } names[] = {{"south", kPhysSouth}, {"east", kPhysEast}, {"west", kPhysWest}, {"north", kPhysNorth},
                      {"start", kPhysStart}, {"rb", kPhysRb},     {"lb", kPhysLb},       {"view", 0},
-                     {"pad", 1u << 30},     {"l3", kPhysL3},       {"r3", kPhysR3}};  // (pad: no button's bit)
+                     {"pad", 1u << 30},     {"l3", kPhysL3},       {"r3", kPhysR3},
+                     {"up", 1u << SDL_GAMEPAD_BUTTON_DPAD_UP},       {"down", 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+                     {"left", 1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT},   {"right", 1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT}};  // (pad: no button's bit)
         while (s && *s) {
             char* end;
             const double at = strtod(s, &end);
@@ -937,6 +940,12 @@ void mgs2Layout(PADStatus& p, bool muted) {
         if (s_phys & kPhysEast) b |= PAD_BUTTON_B;
         if (s_phys & kPhysWest) b |= PAD_BUTTON_X;
         if (s_phys & kPhysNorth) b |= PAD_BUTTON_Y;
+    }
+    if (!s_padScript.empty()) {  // (R2_PAD_SCRIPT's D-pad)
+        if (s_phys & (1u << SDL_GAMEPAD_BUTTON_DPAD_UP)) b |= PAD_BUTTON_UP;
+        if (s_phys & (1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN)) b |= PAD_BUTTON_DOWN;
+        if (s_phys & (1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT)) b |= PAD_BUTTON_LEFT;
+        if (s_phys & (1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) b |= PAD_BUTTON_RIGHT;
     }
     if (held(settings::PadFirst)) b |= PAD_TRIGGER_Z;  // (first person view)
     // Move with the weapon up (LB; issues #31, #34): as L1 does in the Master Collection. The game's own
