@@ -1871,6 +1871,18 @@ void hdrTick() {
     }
 }
 
+#ifdef __ANDROID__
+enum class GpuTest { Off, SkipSmall, SkipBig, Count };
+GpuTest s_gpuTest = GpuTest::Off;
+const char* gpuTestName(GpuTest t) {
+    switch (t) {
+    case GpuTest::SkipSmall: return "Skip small draws";
+    case GpuTest::SkipBig: return "Skip big draws";
+    default: return "Off";
+    }
+}
+#endif
+
 void pageDisplay(settings::Settings& s) {
     heading("SCREEN");
     {
@@ -1884,6 +1896,14 @@ void pageDisplay(settings::Settings& s) {
     if (enumRow("Internal resolution", s.resolution, settings::resolutionName,
                 "What the game renders at. Window size follows the window; 4K renders 2160 lines whatever the window size."))
         s_changed = s_display = true;
+#ifdef __ANDROID__
+    // A test of what the GPU runs out of time on (never saved): skips some draws, so the picture breaks
+    // while it is on. The perf log names the test in each report.
+    if (enumRow("GPU load test", s_gpuTest, gpuTestName,
+                "A TEST, NOT A SETTING: skips some of the game's draws so the log shows what slows the GPU. "
+                "Parts of the picture vanish while it is on. Off again when the game restarts."))
+        setGpuTest(int(s_gpuTest));
+#endif
     {
         // MSAA: Aurora sets it up when it starts (WebGPU has 1 or 4 samples only)
         static const int startMsaa = s.msaa;  // (what this session runs with)

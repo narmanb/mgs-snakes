@@ -1,0 +1,37 @@
+diff --git a/include/aurora/gfx.h b/include/aurora/gfx.h
+index 5d25e71..58be71c 100644
+--- a/include/aurora/gfx.h
++++ b/include/aurora/gfx.h
+@@ -39,6 +39,7 @@ void aurora_enable_vsync(bool enabled);
+ // waiting for a surface texture (acquireNs) and in Present (presentNs). With V-Sync, or a driver
+ // that forces it, the waits for the display show up here.
+ void aurora_get_present_timing(uint64_t* presents, uint64_t* acquireNs, uint64_t* presentNs);
++void aurora_set_gpu_test(int mode);
+ // The present mode the primary target is configured with (WGPUPresentMode; 0 before the first)
+ uint32_t aurora_get_present_mode();
+ #ifdef __ANDROID__
+diff --git a/lib/gx/pipeline.cpp b/lib/gx/pipeline.cpp
+index e9b0337..0885f1a 100644
+--- a/lib/gx/pipeline.cpp
++++ b/lib/gx/pipeline.cpp
+@@ -61,7 +61,20 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
+   return pipeline;
+ }
+ 
++} // namespace aurora::gx
++
++// GPU load test (set from the game's menu, never saved): 1 skips the draws of 24 indices or
++// fewer (half the draws, few vertices), 2 the draws of more than 1024 (few draws, most of the
++// vertices). Which one frees the GPU says whether it runs out of time on draws or on vertices.
++static std::atomic<int> g_gpuTest{0};
++extern "C" void aurora_set_gpu_test(int mode) { g_gpuTest.store(mode, std::memory_order_relaxed); }
++
++namespace aurora::gx {
+ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
++  if (const int test = g_gpuTest.load(std::memory_order_relaxed)) {
++    const uint32_t count = data.indexCount ? data.indexCount : data.vtxCount;
++    if (test == 1 ? count <= 24 : count > 1024) return;
++  }
+   auto& bound = gfx::g_passBindings;
+   if (bound.pipelineRef != data.pipeline || !bound.pipeline.main) {
+     bound.pipelineRef = data.pipeline;

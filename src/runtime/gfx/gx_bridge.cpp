@@ -2698,6 +2698,16 @@ PerfCounters perfCounters() {
 // Every thread of the process over the window: CPU (utime+stime) and time waiting to run
 // (schedstat), per frame, the CPU it last ran on; and the GPU's own busy figure where the kernel
 // lets an app read it (Adreno: kgsl). Which thread, or the GPU, runs out of time when frames drop.
+static int s_gpuTestMode = 0;
+static const char* gpuTestText(int mode) {
+    return mode == 1 ? "skipping draws of 24 indices or fewer" : mode == 2 ? "skipping draws of more than 1024 indices" : "off";
+}
+void setGpuTest(int mode) {
+    s_gpuTestMode = mode;
+    aurora_set_gpu_test(mode);
+    logf("rp5", "GPU load test: %s", gpuTestText(mode));
+}
+
 static void logThreadsWindow(double frames) {
     struct T { u64 cpuTicks = 0, waitNs = 0; };
     static std::unordered_map<int, T> prev;
@@ -2773,7 +2783,7 @@ static void logThreadsWindow(double frames) {
     const bool haveClk = readNum("/sys/class/kgsl/kgsl-3d0/gpuclk", clk) ||
                          readNum("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", clk);
     if (haveBusy || haveClk) {
-        logf("rp5", "GPU busy %lld%%, clock %lld MHz", busy, clk >= 0 ? clk / 1000000 : -1);
+        logf("rp5", "GPU busy %lld%%, clock %lld MHz; GPU load test %s", busy, clk >= 0 ? clk / 1000000 : -1, gpuTestText(s_gpuTestMode));
     } else if (!gpuWarned) {
         gpuWarned = true;
         logf("rp5", "GPU busy: the kernel's GPU figures are not readable (%s)", strerror(errno));

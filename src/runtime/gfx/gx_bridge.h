@@ -29,6 +29,7 @@ struct PerfCounters {
 };
 PerfCounters perfCounters();
 void logPerfWindow(const PerfCounters& start, double frames);
+void setGpuTest(int mode);  // the menu's GPU load test (Aurora skips some draws); 0 off
 #endif
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)
