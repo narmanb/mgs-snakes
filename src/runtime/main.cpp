@@ -17,6 +17,9 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <unwind.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <ucontext.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_system.h>
@@ -464,6 +467,68 @@ void printHostStack(FILE* f, int skip) {
 }
 #endif
 
+#ifdef __ANDROID__
+// Android crash reports. The unwinder cannot be trusted on a guest fiber's stack (it faulted
+// there), so: the interrupted pc and lr from the signal frame, then the frame-pointer chain read
+// with process_vm_readv (a bad pointer is an error, not another fault). Then this process's own
+// logcat lines: abort()'s reason (the allocator, FORTIFY, ART, the C++ library) is written
+// there and nowhere else.
+static bool safeRead(uintptr_t a, void* out, size_t n) {
+    iovec local{out, n}, remote{reinterpret_cast<void*>(a), n};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == ssize_t(n);
+}
+static void printAddr(FILE* f, const char* what, uintptr_t pc) {
+    Dl_info di{};
+    if (pc && dladdr(reinterpret_cast<void*>(pc), &di) && di.dli_fname) {
+        const char* lib = strrchr(di.dli_fname, '/');
+        std::string name = di.dli_sname ? di.dli_sname : "?";
+        int status = 0;
+        if (char* dm = di.dli_sname ? abi::__cxa_demangle(di.dli_sname, nullptr, nullptr, &status) : nullptr) {
+            if (status == 0) name = dm;
+            free(dm);
+        }
+        fprintf(f, "  %s %s+0x%lx (%s+0x%lx)\n", what, name.c_str(), (unsigned long)(pc - uintptr_t(di.dli_saddr)),
+                lib ? lib + 1 : di.dli_fname, (unsigned long)(pc - uintptr_t(di.dli_fbase)));
+    } else {
+        fprintf(f, "  %s %p\n", what, reinterpret_cast<void*>(pc));
+    }
+}
+static void androidCrashReport(FILE* f, const void* ucv) {
+    if (ucv) {
+        const auto& m = static_cast<const ucontext_t*>(ucv)->uc_mcontext;
+        fprintf(f, "host registers: pc %llx lr %llx sp %llx fp %llx\n", (unsigned long long)m.pc, (unsigned long long)m.regs[30],
+                (unsigned long long)m.sp, (unsigned long long)m.regs[29]);
+        printAddr(f, "at", uintptr_t(m.pc));
+        printAddr(f, "from", uintptr_t(m.regs[30]));
+        uintptr_t fp = uintptr_t(m.regs[29]);
+        for (int i = 0; i < 40 && fp && !(fp & 15); i++) {
+            uintptr_t rec[2];
+            if (!safeRead(fp, rec, sizeof rec)) break;
+            printAddr(f, "called from", rec[1]);
+            if (rec[0] <= fp || rec[0] - fp > (64u << 20)) break;
+            fp = rec[0];
+        }
+    }
+    fflush(f);
+    char pid[32];
+    snprintf(pid, sizeof pid, "--pid=%d", int(getpid()));
+    fprintf(f, "logcat, this process's last lines:\n");
+    fflush(f);
+    const pid_t child = fork();
+    if (child == 0) {
+        dup2(fileno(f), STDOUT_FILENO);
+        dup2(fileno(f), STDERR_FILENO);
+        execl("/system/bin/logcat", "logcat", "-d", "-t", "60", pid, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    if (child > 0) {
+        int status = 0;
+        for (int i = 0; i < 300 && waitpid(child, &status, WNOHANG) == 0; i++) usleep(10000);
+    }
+    fflush(f);
+}
+#endif
+
 // A crash outside guest memory (memory.cpp's SIGSEGV handler passes those on), SIGILL, SIGFPE.
 void hostCrash(int sig, void* info, void* uc) {
     (void)uc;
@@ -472,7 +537,11 @@ void hostCrash(int sig, void* info, void* uc) {
     reporting = 1;
     const siginfo_t* si = static_cast<const siginfo_t*>(info);
     fprintf(stderr, "\nFATAL: host signal %d (%s) at address %p\n", sig, strsignal(sig), si ? si->si_addr : nullptr);
+#ifdef __ANDROID__
+    androidCrashReport(stderr, uc);
+#else
     printHostStack(stderr, 0);
+#endif
     if (g_trace) printTraceRing(stderr, 40);
     quit(3);
 }
@@ -537,9 +606,14 @@ static LONG WINAPI onHostCrash(EXCEPTION_POINTERS* ep) {
 
 // abort() (Aurora's and the C++ library's last resort, std::terminate) ends the process through
 // __fastfail, past the unhandled-exception filter: say where it came from first.
-static void onAbort(int) {
+static void onAbortAt(const void* uc) {
     fprintf(stderr, "\n[%9.3f] FATAL: abort() called\n", double(tbNow() - s_t0Tb) / double(kTbClock));
+#ifdef __ANDROID__
+    androidCrashReport(stderr, uc);
+#else
+    (void)uc;
     printHostStack(stderr, 1);
+#endif
     fprintf(stderr, "%s", guestBacktrace().c_str());
     if (g_trace) {
         fprintf(stderr, "recent guest functions (oldest first):\n");
@@ -547,6 +621,7 @@ static void onAbort(int) {
     }
     quit(4);
 }
+static void onAbort(int) { onAbortAt(nullptr); }
 
 bool envFlag(const char* name) {
     const char* v = getenv(name);
@@ -1473,7 +1548,13 @@ int main(int argc, char** argv) {
     if (!prepare) setupLogOutput(argc, argv);  // (the setup step: its lines go to RecompLauncher only)
     if (envFlag("R2_TRACE")) g_trace = true;
 #ifndef _WIN32
-    signal(SIGABRT, onAbort);
+    {
+        struct sigaction sa{};
+        sa.sa_sigaction = [](int, siginfo_t*, void* uc) { onAbortAt(uc); };
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGABRT, &sa, nullptr);
+    }
     std::set_terminate([] { onAbort(SIGABRT); });
     signal(SIGINT, [](int) { quit(0); });
     signal(SIGTERM, [](int) { quit(0); });
