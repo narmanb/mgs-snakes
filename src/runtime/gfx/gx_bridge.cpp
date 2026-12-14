@@ -34,6 +34,12 @@
 #include <thread>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <pthread.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <cerrno>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 #endif
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/gx/GXCommandList.h>
@@ -2689,6 +2695,91 @@ PerfCounters perfCounters() {
     return perf;
 }
 
+// Every thread of the process over the window: CPU (utime+stime) and time waiting to run
+// (schedstat), per frame, the CPU it last ran on; and the GPU's own busy figure where the kernel
+// lets an app read it (Adreno: kgsl). Which thread, or the GPU, runs out of time when frames drop.
+static void logThreadsWindow(double frames) {
+    struct T { u64 cpuTicks = 0, waitNs = 0; };
+    static std::unordered_map<int, T> prev;
+    std::unordered_map<int, T> now;
+    std::string line;
+    const double tick = 1000.0 / double(sysconf(_SC_CLK_TCK));
+    std::vector<std::tuple<double, double, int, int, std::string>> rows;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (dirent* e = readdir(d)) {
+            const int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char path[64], buf[1024];
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            FILE* f = fopen(path, "r");
+            if (!f) continue;
+            const size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            char* open = strchr(buf, '(');
+            char* close = strrchr(buf, ')');
+            if (!open || !close) continue;
+            std::string name(open + 1, close);
+            // fields after ")": 3 state ... 14 utime 15 stime ... 39 processor
+            unsigned long long ut = 0, st = 0;
+            int cpu = -1, field = 3;
+            for (char* q = close + 2; *q && field <= 39; ++field) {
+                char* end = nullptr;
+                const unsigned long long v = strtoull(q, &end, 10);
+                if (field == 14) ut = v;
+                else if (field == 15) st = v;
+                else if (field == 39) cpu = int(v);
+                q = strchr(q, ' ');
+                if (!q) break;
+                ++q;
+            }
+            T t{ut + st, 0};
+            snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+            if (FILE* g = fopen(path, "r")) {
+                unsigned long long run = 0, wait = 0;
+                if (fscanf(g, "%llu %llu", &run, &wait) == 2) t.waitNs = wait;
+                fclose(g);
+            }
+            now[tid] = t;
+            const auto it = prev.find(tid);
+            if (it == prev.end()) continue;
+            const double cpuMs = double(t.cpuTicks - it->second.cpuTicks) * tick / frames;
+            const double waitMs = double(t.waitNs - it->second.waitNs) / 1e6 / frames;
+            if (cpuMs >= 0.3) rows.emplace_back(cpuMs, waitMs, tid, cpu, name);
+        }
+        closedir(d);
+    }
+    prev.swap(now);
+    if (!rows.empty()) {
+        std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return std::get<0>(a) > std::get<0>(b); });
+        for (auto& [cpuMs, waitMs, tid, cpu, name] : rows) {
+            char b[160];
+            snprintf(b, sizeof b, "%s%s %.2f (waiting to run %.2f) on cpu %d", line.empty() ? "" : "; ", name.c_str(), cpuMs, waitMs, cpu);
+            line += b;
+        }
+        logf("rp5", "threads, CPU ms/frame: %s", line.c_str());
+    }
+    // GPU: busy % and clock over the last stretch (kgsl), when readable
+    auto readNum = [](const char* path, long long& v) {
+        FILE* f = fopen(path, "r");
+        if (!f) return false;
+        const bool ok = fscanf(f, "%lld", &v) == 1;
+        fclose(f);
+        return ok;
+    };
+    static bool gpuWarned = false;
+    long long busy = -1, clk = -1;
+    const bool haveBusy = readNum("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", busy);
+    const bool haveClk = readNum("/sys/class/kgsl/kgsl-3d0/gpuclk", clk) ||
+                         readNum("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", clk);
+    if (haveBusy || haveClk) {
+        logf("rp5", "GPU busy %lld%%, clock %lld MHz", busy, clk >= 0 ? clk / 1000000 : -1);
+    } else if (!gpuWarned) {
+        gpuWarned = true;
+        logf("rp5", "GPU busy: the kernel's GPU figures are not readable (%s)", strerror(errno));
+    }
+}
+
 void logPerfWindow(const PerfCounters& start, double frames) {
     const auto perf = perfCounters();
     const auto ms = [](u64 ticks) { return double(ticks) * 1000.0 / double(kTbClock); };
@@ -2710,6 +2801,7 @@ void logPerfWindow(const PerfCounters& start, double frames) {
          double(perf.cpSyncs - start.cpSyncs) / frames, ms(perf.cpSyncTb - start.cpSyncTb) / frames,
          double(perf.tokenSyncs - start.tokenSyncs) / frames, ms(perf.tokenSyncTb - start.tokenSyncTb) / frames,
          s_threaded ? "on" : "off", double(perf.bridgeCpuNs - start.bridgeCpuNs) / 1e6 / frames);
+    logThreadsWindow(frames);
 }
 #endif
 
