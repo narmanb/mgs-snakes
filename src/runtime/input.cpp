@@ -677,9 +677,14 @@ int vibrationDevice() {
 void setVibrationDevice(int which) {
     if (!s_pads) return;
     if (JoystickAccess joy; joy) {
-        PADControlMotor(0, PAD_MOTOR_STOP);  // (what shakes now, before the other takes over)
+        // (Android: Java calls, and the menu can run on a guest fiber)
+        bool switched = false;
+        onHostStack([&] {
+            PADControlMotor(0, PAD_MOTOR_STOP);  // (what shakes now, before the other takes over)
+            switched = PADSetForceDeviceRumble(0, which == 1);
+        });
         s_rumbleSent[0] = ~0u;
-        if (PADSetForceDeviceRumble(0, which == 1)) logf("input", "vibration on %s", which == 1 ? "this device" : "the controller");
+        if (switched) logf("input", "vibration on %s", which == 1 ? "this device" : "the controller");
     }
 }
 

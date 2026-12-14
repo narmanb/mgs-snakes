@@ -525,7 +525,10 @@ std::string clockText(const PerfWindow& w) {
         s += b;
     }
     int percent = -1;
-    if (SDL_GetPowerInfo(nullptr, &percent) == SDL_POWERSTATE_ON_BATTERY) {
+    SDL_PowerState power = SDL_POWERSTATE_UNKNOWN;
+    // (Android: a Java call; this runs on a guest fiber, whose stack ART takes for an overflow)
+    onHostStack([&] { power = SDL_GetPowerInfo(nullptr, &percent); });
+    if (power == SDL_POWERSTATE_ON_BATTERY) {
         snprintf(b, sizeof b, ", on battery (%d%%)", percent);
         s += b;
     }
