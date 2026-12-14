@@ -750,7 +750,7 @@ void frameLog(u64 endStart, u64 endDone) {
     static const int secs = getenv("R2_FRAME_LOG") ? std::max(1, atoi(getenv("R2_FRAME_LOG"))) : 0;
     if (!secs) return;
     static u64 last = 0, windowStart = 0, frames = 0, over = 0, maxInterval = 0, endSum = 0, endMax = 0, drawsSum = 0,
-               drawsMax = 0;
+               drawsMax = 0, gpuDrawsSum = 0;
     // Aurora's per-frame buffers, largest frame (its stats describe the last frame it finished)
     static u32 vertMax = 0, idxMax = 0, uniMax = 0, storMax = 0;
     const u64 period = u64(double(kTbClock) / viRate());
@@ -767,6 +767,7 @@ void frameLog(u64 endStart, u64 endDone) {
     drawsSum += s_frameDraws;
     drawsMax = std::max<u64>(drawsMax, s_frameDraws);
     if (const AuroraStats* st = aurora_get_stats()) {
+        gpuDrawsSum += st->drawCallCount;  // GPU draws (after merging and batching)
         vertMax = std::max(vertMax, st->lastVertSize);
         idxMax = std::max(idxMax, st->lastIndexSize);
         uniMax = std::max(uniMax, st->lastUniformSize);
@@ -775,16 +776,17 @@ void frameLog(u64 endStart, u64 endDone) {
     if (endDone - windowStart >= u64(secs == 1 ? 10 : secs) * kTbClock) {
         auto ms = [](u64 tb) { return double(tb) * 1000.0 / double(kTbClock); };
         logf("frame", "%llu frames (%.1f fps), %llu over 1.5 periods, longest %.2f ms; end of frame avg %.2f max %.2f ms; "
-             "%llu draws/frame (max %llu); largest frame: verts %u KiB, indices %u KiB, uniforms %u KiB, storage %u KiB; "
+             "%llu draws/frame (max %llu), %llu GPU draws/frame; largest frame: verts %u KiB, indices %u KiB, uniforms %u KiB, storage %u KiB; "
              "waits on Aurora a frame: %.1f syncs %.2f ms, frame start %.2f ms",
              (unsigned long long)frames, double(frames) * double(kTbClock) / double(endDone - windowStart),
              (unsigned long long)over, ms(maxInterval), ms(endSum) / double(frames), ms(endMax),
-             (unsigned long long)(drawsSum / frames), (unsigned long long)drawsMax, vertMax >> 10, idxMax >> 10,
+             (unsigned long long)(drawsSum / frames), (unsigned long long)drawsMax,
+             (unsigned long long)(gpuDrawsSum / frames), vertMax >> 10, idxMax >> 10,
              uniMax >> 10, storMax >> 10, double(s_syncs) / double(frames), ms(s_syncTb) / double(frames),
              ms(s_beginTb) / double(frames));
         windowStart = endDone;
         s_syncs = s_syncTb = s_beginTb = 0;
-        frames = over = maxInterval = endSum = endMax = drawsSum = drawsMax = 0;
+        frames = over = maxInterval = endSum = endMax = drawsSum = drawsMax = gpuDrawsSum = 0;
         vertMax = idxMax = uniMax = storMax = 0;
     }
 }
@@ -857,6 +859,9 @@ void endFrameNow(bool repeat) {
     const u64 endDone = tbNow();
     frameLog(endStart, endDone);
     if (!repeat) diagFramePresented(s_frameDraws, endDone - endStart);  // session log: perf lines, stall reports (profiler.cpp)
+#ifdef __ANDROID__
+    if (const AuroraStats* st = aurora_get_stats()) s_androidPerf.gpuDraws += st->drawCallCount;
+#endif
     tileFrameEnd();
     hudFrameEnd(s_frameWorldDraws >= 20);  // (a few perspective draws could be a 2D screen's detail)
     s_frameWorldDraws = 0;
@@ -2702,6 +2707,13 @@ static int s_gpuTestMode = 0;
 static const char* gpuTestText(int mode) {
     return mode == 1 ? "skipping draws of 24 indices or fewer" : mode == 2 ? "skipping draws of more than 1024 indices" : "off";
 }
+static bool s_drawBatching = true;
+void setDrawBatching(bool on) {
+    s_drawBatching = on;
+    aurora_set_draw_batching(on);
+    logf("rp5", "draw batching %s", on ? "on" : "off");
+}
+
 void setGpuTest(int mode) {
     s_gpuTestMode = mode;
     aurora_set_gpu_test(mode);
@@ -2783,7 +2795,8 @@ static void logThreadsWindow(double frames) {
     const bool haveClk = readNum("/sys/class/kgsl/kgsl-3d0/gpuclk", clk) ||
                          readNum("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", clk);
     if (haveBusy || haveClk) {
-        logf("rp5", "GPU busy %lld%%, clock %lld MHz; GPU load test %s", busy, clk >= 0 ? clk / 1000000 : -1, gpuTestText(s_gpuTestMode));
+        logf("rp5", "GPU busy %lld%%, clock %lld MHz; GPU load test %s; draw batching %s", busy, clk >= 0 ? clk / 1000000 : -1,
+             gpuTestText(s_gpuTestMode), s_drawBatching ? "on" : "off");
     } else if (!gpuWarned) {
         gpuWarned = true;
         logf("rp5", "GPU busy: the kernel's GPU figures are not readable (%s)", strerror(errno));
@@ -2799,7 +2812,7 @@ void logPerfWindow(const PerfCounters& start, double frames) {
                  "GX drain %.2f ms/frame (%llu calls), %.1f GX wake signals/frame, begin %.2f ms/frame, EFB/XFB copies %llu/%llu, "
                  "XFB CPU readbacks %llu in %.2f ms, pipelines built/queued %u/%u, skipped/uber draws %u/%u; "
                  "syncs that waited for the renderer: on CP reads %.1f/frame %.2f ms/frame, on draw done/tokens %.1f/frame %.2f ms/frame; "
-                 "GX bridge thread %s, its CPU %.2f ms/frame",
+                 "GX bridge thread %s, its CPU %.2f ms/frame; GPU draws %.0f/frame",
          settings::resolutionName(config.resolution), config.vsync < 0 ? "auto" : config.vsync ? "on" : "off",
          s_gxThread ? "threaded" : "inline", uber == 2 ? "forced" : uber ? "hybrid" : "off",
          config.precompileShaders && !envFlag("R2_NO_PRECOMPILE") ? "on" : "off", config.msaa,
@@ -2810,7 +2823,8 @@ void logPerfWindow(const PerfCounters& start, double frames) {
          perf.pipelines - start.pipelines, perf.queued, perf.skipped - start.skipped, perf.uber - start.uber,
          double(perf.cpSyncs - start.cpSyncs) / frames, ms(perf.cpSyncTb - start.cpSyncTb) / frames,
          double(perf.tokenSyncs - start.tokenSyncs) / frames, ms(perf.tokenSyncTb - start.tokenSyncTb) / frames,
-         s_threaded ? "on" : "off", double(perf.bridgeCpuNs - start.bridgeCpuNs) / 1e6 / frames);
+         s_threaded ? "on" : "off", double(perf.bridgeCpuNs - start.bridgeCpuNs) / 1e6 / frames,
+         double(perf.gpuDraws - start.gpuDraws) / frames);
     logThreadsWindow(frames);
 }
 #endif

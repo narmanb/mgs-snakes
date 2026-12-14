@@ -1,0 +1,657 @@
+diff --git a/include/aurora/gfx.h b/include/aurora/gfx.h
+index 58be71c..8a89ac9 100644
+--- a/include/aurora/gfx.h
++++ b/include/aurora/gfx.h
+@@ -40,6 +40,7 @@ void aurora_enable_vsync(bool enabled);
+ // that forces it, the waits for the display show up here.
+ void aurora_get_present_timing(uint64_t* presents, uint64_t* acquireNs, uint64_t* presentNs);
+ void aurora_set_gpu_test(int mode);
++void aurora_set_draw_batching(bool enabled);
+ // The present mode the primary target is configured with (WGPUPresentMode; 0 before the first)
+ uint32_t aurora_get_present_mode();
+ #ifdef __ANDROID__
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index d3f304f..7f8efb4 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -420,8 +420,9 @@ void initialize() {
+     };
+     out = g_device.CreateBuffer(&descriptor);
+   };
+-  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
+-               "Shared Uniform Buffer");
++  // (slack past the frame's uniforms: a draw binds UniformBindingSize bytes from its offset)
++  createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
++               UniformBufferSize + UniformBindingSlack, "Shared Uniform Buffer");
+   createBuffer(g_resources.vertexBuffer,
+                wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
+                "Shared Vertex Buffer");
+@@ -510,7 +511,7 @@ void initialize() {
+         wgpu::BindGroupEntry{
+             .binding = 0,
+             .buffer = g_resources.uniformBuffer,
+-            .size = gx::MaxUniformSize,
++            .size = uniform_binding_size(),
+         },
+     };
+     const wgpu::BindGroupDescriptor bindGroupDescriptor{
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index ce946cd..84232c7 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1583,6 +1583,26 @@ Range push_uniform(const uint8_t* data, size_t length) {
+   return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
+ }
+ 
++Range push_uniform_aligned(const uint8_t* data, size_t length, size_t alignment) {
++  ZoneScoped;
++  if (!check_recording("push_uniform")) {
++    return {};
++  }
++  return push(current_frame_packet().uniforms, data, length, alignment);
++}
++
++size_t uniform_end() noexcept {
++  if (!g_recorder.active()) {
++    return 0;
++  }
++  return current_frame_packet().uniforms.size();
++}
++
++uint32_t uniform_binding_size() noexcept {
++  const uint64_t limit = resources().limits.maxUniformBufferBindingSize;
++  return static_cast<uint32_t>(std::min<uint64_t>(limit == 0 ? 16384 : limit, UniformBindingSlack));
++}
++
+ Range push_storage(const uint8_t* data, size_t length) {
+   ZoneScoped;
+   if (!check_recording("push_storage")) {
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index 4653c44..455e3b1 100644
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -92,6 +92,10 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
+   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
+ }
+ Range push_uniform(const uint8_t* data, size_t length);
++// A uniform block placed right after the previous one (alignment 0) or aligned for a dynamic offset
++Range push_uniform_aligned(const uint8_t* data, size_t length, size_t alignment);
++size_t uniform_end() noexcept;           // the frame's uniform bytes so far (where the next block starts)
++uint32_t uniform_binding_size() noexcept; // bytes each uniform binding covers from its offset
+ template <typename T>
+ Range push_uniform(const T& data) {
+   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+index df3e4d2..48c63fc 100644
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -8,6 +8,7 @@ inline constexpr bool UseTextureBuffer = true;
+ // game frames in one presented frame (~54,000 draws): uniforms 29 MiB, vertices 6, indices 3.2,
+ // storage 13.3. A draw that still does not fit is dropped (frame_has_room), not fatal.
+ inline constexpr uint64_t UniformBufferSize = 50331648; // 48 MiB
++inline constexpr uint64_t UniformBindingSlack = 65536;  // past the end of the uniform buffer: a binding's reach
+ inline constexpr uint64_t VertexBufferSize = 10485760;   // 10 MiB
+ inline constexpr uint64_t IndexBufferSize = 5242880;     // 5 MiB
+ inline constexpr uint64_t StorageBufferSize = 20971520; // 20 MiB
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 6e08821..ae2a4c6 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -178,6 +178,15 @@ struct DrawCache {
+   GXVtxFmt lastDrawFmt = GX_MAX_VTXFMT;
+   u32 zFreezePlaneGen = ~0u; // plane in the current uniform
+   u32 nbtCacheGen = ~0u;     // GXState::nbtCache in the current uniform
++  // Draw batches (shader_info.hpp): the GX uniform block of the current state, without its tail
++  // (padded to the tail's offset); the tail of the block at uniformRange (first vertex 0); and
++  // the tail of the last draw recorded (of its last block, in a batch).
++  ByteBuffer uniformBytes;
++  bool uniformBytesValid = false;
++  std::array<u32, 16> blockTail{};
++  bool blockValid = false;
++  std::array<u32, 16> curTail{};
++  bool curTailValid = false;
+ };
+ DrawCache sDrawCache;
+ 
+@@ -1909,8 +1918,58 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
+   return vtxSize;
+ }
+ 
+-static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+-                         u32 numIndices) noexcept {
++// Appends a draw's vertices (pushed right after the last draw's) to the last draw: indices
++// rebased past its vertices (indexing the last draw too unless both are whole triangle lists).
++static void append_to_draw(DrawData& lastDraw, GXPrimitive prim, u16 vtxCount, gfx::Range vertRange) noexcept {
++  u32 numIndices = 0;
++  gfx::Range idxRange;
++  static ByteBuffer idxBuf;
++  const bool hadIndexRange = lastDraw.idxRange.size != 0;
++  // The merged draw stays non-indexed only if both parts are plain lists of whole triangles;
++  // otherwise index both (a previous draw without indices may also be an empty strip/fan,
++  // whose leftover vertices must not pair up with this draw's).
++  const bool lastPlain = lastDraw.indexCount == 0 && !hadIndexRange;
++  const bool indexed = !lastPlain || prim != GX_TRIANGLES || (lastDraw.vtxCount % 3) != 0;
++  if (indexed && lastPlain) {
++    // Generate triangle index buffer for previous draw
++    lastDraw.indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, lastDraw.vtxCount);
++  }
++  if (indexed) {
++    numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw.vtxCount, vtxCount);
++    idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
++    idxBuf.clear();
++  }
++  CHECK(lastDraw.vertRange.offset + lastDraw.vertRange.size == vertRange.offset,
++        "Non-consecutive vertex ranges ({} < {})", lastDraw.vertRange.offset + lastDraw.vertRange.size,
++        vertRange.offset);
++  if (hadIndexRange) {
++    CHECK(lastDraw.idxRange.offset + lastDraw.idxRange.size == idxRange.offset,
++          "Non-consecutive index ranges ({} < {})", lastDraw.idxRange.offset + lastDraw.idxRange.size,
++          idxRange.offset);
++  }
++  lastDraw.vertRange.size += vertRange.size;
++  if (lastDraw.idxRange.size == 0) {
++    lastDraw.idxRange = idxRange;
++  } else {
++    lastDraw.idxRange.size += idxRange.size;
++  }
++  lastDraw.vtxCount += vtxCount;
++  lastDraw.indexCount += numIndices;
++  gfx::detail::increment_merged_draw_count();
++}
++
++} // namespace aurora::gx::fifo
++
++// Draw batching on (default) or off: aurora_set_draw_batching, or AURORA_NO_BATCH=1 at start
++static std::atomic<bool> g_drawBatching{std::getenv("AURORA_NO_BATCH") == nullptr};
++extern "C" void aurora_set_draw_batching(bool enabled) { g_drawBatching.store(enabled, std::memory_order_relaxed); }
++
++namespace aurora::gx::fifo {
++// idxIn: the draw's own indices (GX_AURORA_DRAW_INDEXED; never batched), else built here.
++// batchCandidate: the vertices were pushed right after the last draw's, which may take this
++// draw into its batch.
++static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange,
++                         const gfx::Range* idxIn, u32 idxInCount, bool batchCandidate) noexcept {
+   auto& state = g_gxState;
+   auto& cache = sDrawCache;
+ 
+@@ -1995,14 +2054,29 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     std::atomic_ref{gfx::detail::resources().stats.uberDraws}.fetch_add(1, std::memory_order_relaxed);
+   }
+ 
+-  const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+-  if (!uniformValid) {
+-    cache.uniformRange = useUber ? build_uber_uniform(cache.config.shaderConfig, cache.shaderInfo)
+-                                 : build_uniform(cache.shaderInfo);
+-    cache.uniformUber = useUber;
++  if (useUber) {
++    const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
++    if (!uniformValid) {
++      cache.uniformRange = build_uber_uniform(cache.config.shaderConfig, cache.shaderInfo);
++      cache.uniformUber = true;
++      cache.zFreezePlaneGen = state.zFreezePlaneGen;
++      cache.nbtCacheGen = state.nbtCacheGen;
++      state.dirty &= ~DirtyUniform;
++    }
++    cache.uniformBytesValid = cache.blockValid = cache.curTailValid = false;
++  } else if ((state.dirty & DirtyUniform) != 0 || !cache.uniformBytesValid || cache.uniformUber) {
++    cache.uniformBytes.clear();
++    fill_gx_uniform(cache.uniformBytes, cache.shaderInfo);
++    const size_t tailAt = batch_tail_offset(cache.shaderInfo.uniformExact);
++    if (cache.uniformBytes.size() < tailAt) {
++      cache.uniformBytes.append_zeroes(tailAt - cache.uniformBytes.size());
++    }
++    cache.uniformBytesValid = true;
++    cache.uniformUber = false;
+     cache.zFreezePlaneGen = state.zFreezePlaneGen;
+     cache.nbtCacheGen = state.nbtCacheGen;
+     state.dirty &= ~DirtyUniform;
++    cache.blockValid = cache.curTailValid = false;
+   }
+   if (cache.config.shaderConfig.fogRangeEnabled) {
+     const auto key = fog_range_lut_key();
+@@ -2025,6 +2099,75 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     instanceCount = vtxCount;
+   }
+   cache.lastDrawFmt = fmt;
++
++  // The draw's batch tail (shader_info.hpp); [0], its first vertex in the batch, set below
++  const u32 uniformStride = useUber ? 0 : batch_uniform_stride(cache.shaderInfo.uniformExact);
++  std::array<u32, 16> tail{};
++  tail[1] = immediates.currentPnMtx;
++  tail[2] = immediates.fogRangeBase;
++  for (u32 i = 0; i < MaxIndexAttr; ++i) {
++    tail[4 + i] = immediates.arrayStart[i];
++  }
++  static ByteBuffer block;
++
++  // Into the last draw's batch: same pipeline, textures and blend constant, its vertices right
++  // before these, and room in its uniform binding with the blocks back to back
++  if (batchCandidate && !useUber && idxIn == nullptr && instanceCount == 1 &&
++      g_drawBatching.load(std::memory_order_relaxed)) {
++    auto* last = gfx::get_last_draw_command<DrawData>();
++    if (last != nullptr && last->instanceCount == 1 && last->pipeline == cache.pipelineRef &&
++        last->bindGroups.textureBindGroup == cache.bindGroups.textureBindGroup && last->dstAlpha == state.dstAlpha &&
++        last->uniformStride == uniformStride && last->vertRange.offset + last->vertRange.size == vertRange.offset &&
++        last->vtxCount + vtxCount <= 0xFFFFu) {
++      if (cache.curTailValid && std::equal(tail.begin() + 1, tail.end(), cache.curTail.begin() + 1)) {
++        // Nothing the shader reads changed: more vertices for the last draw (of the batch)
++        append_to_draw(*last, prim, vtxCount, vertRange);
++        return;
++      }
++      const u32 count = std::max(last->immediateData.batchCount, 1u);
++      const size_t next = size_t(last->uniformRange.offset) + size_t(count) * uniformStride;
++      if (count < batch_capacity(cache.shaderInfo.uniformExact) && gfx::uniform_end() == next) {
++        tail[0] = last->vtxCount;
++        block.clear();
++        block.append(cache.uniformBytes.data(), cache.uniformBytes.size());
++        block.append(tail.data(), sizeof(tail));
++        const auto range = gfx::push_uniform_aligned(block.data(), block.size(), 0);
++        CHECK(range.offset == next, "batch uniform block at {}, expected {}", range.offset, next);
++        append_to_draw(*last, prim, vtxCount, vertRange);
++        last->immediateData.batchCount = count + 1;
++        cache.curTail = tail;
++        cache.curTailValid = true;
++        return;
++      }
++    }
++  }
++
++  // A draw of its own (a batch of one): its block, unless the last one is the same
++  if (!useUber) {
++    if (!cache.blockValid || cache.blockTail != tail) {
++      block.clear();
++      block.append(cache.uniformBytes.data(), cache.uniformBytes.size());
++      block.append(tail.data(), sizeof(tail));
++      cache.uniformRange = gfx::push_uniform(block.data(), block.size());
++      cache.blockTail = tail;
++      cache.blockValid = true;
++    }
++    cache.curTail = tail;
++    cache.curTailValid = true;
++  }
++  gfx::Range idxRange;
++  u32 numIndices = 0;
++  if (idxIn != nullptr) {
++    idxRange = *idxIn;
++    numIndices = idxInCount;
++  } else if (prim != GX_TRIANGLES) {
++    ZoneScopedN("build idx buffer");
++    static ByteBuffer idxBuf;
++    numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
++    idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
++    idxBuf.clear();
++  }
++  immediates.batchCount = 1;
+   gfx::push_draw_command(DrawData{
+       .pipeline = useUber ? cache.uberRef : cache.pipelineRef,
+       .bindGroups = cache.bindGroups,
+@@ -2036,25 +2179,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+       .indexCount = numIndices,
+       .instanceCount = instanceCount,
+       .dstAlpha = state.dstAlpha,
++      .uniformStride = uniformStride,
+   });
+ }
+ 
+-static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
+-  ZoneScoped;
+-  u32 numIndices = 0;
+-  gfx::Range idxRange;
+-
+-  if (prim != GX_TRIANGLES) {
+-    ZoneScopedN("build idx buffer");
+-    static ByteBuffer idxBuf;
+-    numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
+-    idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
+-    idxBuf.clear();
+-  }
+-
+-  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+-}
+-
+ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
+   ZoneScoped;
+   u32 vtxSize;
+@@ -2158,7 +2286,19 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+-  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
++  // (16-bit indices: a merged draw stays within 65535 vertices)
++  const bool canMerge =
++      lastDraw != nullptr && lastDraw->instanceCount == 1 && lastDraw->vtxCount + vtxCount <= 0xFFFFu;
++  // State changed: the draw may still join the last draw's batch (push_gx_draw decides) if its
++  // vertices follow the last draw's
++  if (!canMerge && fmt == sDrawCache.lastDrawFmt && line_mode_for_prim(prim) == 0) {
++    lastDraw = gfx::get_last_draw_command<DrawData>();
++    if (lastDraw != nullptr && (lastDraw->instanceCount != 1 || lastDraw->vtxCount + vtxCount > 0xFFFFu)) {
++      lastDraw = nullptr;
++    }
++  } else if (!canMerge) {
++    lastDraw = nullptr;
++  }
+ 
+   // The frame's buffers are fixed-size: a draw that would overflow one is dropped (and counted)
+   // rather than ending the program. Index bound: lines expand to 12 bytes a vertex at most, and
+@@ -2171,7 +2311,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+         storageNeed += g_gxState.arrays[i].size + 256;
+       }
+     }
+-    const size_t idxNeed = size_t(vtxCount) * 12 + (canMerge ? size_t(lastDraw->vtxCount) * 2 : 0) + 64 * 1024;
++    const size_t idxNeed = size_t(vtxCount) * 12 + (lastDraw != nullptr ? size_t(lastDraw->vtxCount) * 2 : 0) + 64 * 1024;
+     if (!gfx::frame_has_room(totalVtxBytes + 64 * 1024, idxNeed, 64 * 1024, storageNeed)) {
+       reader.take(totalVtxBytes);
+       gfx::note_dropped_draw();
+@@ -2179,51 +2319,16 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     }
+   }
+ 
+-  // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
++  // Push raw vertex data to buffer. Merged and batched draws must remain contiguous with the
++  // previous range (any byte offset works: the shader reads bytes)
+   const auto vertexData = reader.take(totalVtxBytes);
+-  gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
++  gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), lastDraw != nullptr ? 0 : 4);
+ 
+-  // Try to merge with previous draw call
+   if (canMerge) {
+-    u32 numIndices = 0;
+-    gfx::Range idxRange;
+-    static ByteBuffer idxBuf;
+-    const bool hadIndexRange = lastDraw->idxRange.size != 0;
+-    // The merged draw stays non-indexed only if both parts are plain lists of whole triangles;
+-    // otherwise index both (a previous draw without indices may also be an empty strip/fan,
+-    // whose leftover vertices must not pair up with this draw's).
+-    const bool lastPlain = lastDraw->indexCount == 0 && !hadIndexRange;
+-    const bool indexed = !lastPlain || prim != GX_TRIANGLES || (lastDraw->vtxCount % 3) != 0;
+-    if (indexed && lastPlain) {
+-      // Generate triangle index buffer for previous draw
+-      lastDraw->indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, lastDraw->vtxCount);
+-    }
+-    if (indexed) {
+-      numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
+-      idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
+-      idxBuf.clear();
+-    }
+-    CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
+-          "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
+-          vertRange.offset);
+-    if (hadIndexRange) {
+-      CHECK(lastDraw->idxRange.offset + lastDraw->idxRange.size == idxRange.offset,
+-            "Non-consecutive index ranges ({} < {})", lastDraw->idxRange.offset + lastDraw->idxRange.size,
+-            idxRange.offset);
+-    }
+-    lastDraw->vertRange.size += vertRange.size;
+-    if (lastDraw->idxRange.size == 0) {
+-      lastDraw->idxRange = idxRange;
+-    } else {
+-      lastDraw->idxRange.size += idxRange.size;
+-    }
+-    lastDraw->vtxCount += vtxCount;
+-    lastDraw->indexCount += numIndices;
+-    gfx::detail::increment_merged_draw_count();
++    append_to_draw(*lastDraw, prim, vtxCount, vertRange);
+     return;
+   }
+-
+-  handle_draw_unmerged(prim, fmt, vtxCount, vertRange);
++  push_gx_draw(prim, fmt, vtxCount, vertRange, nullptr, 0, lastDraw != nullptr);
+ }
+ 
+ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+@@ -2474,7 +2579,7 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const auto vertexData = reader.take(totalVtxBytes);
+     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
+     if (indexCount != 0) {
+-      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
++      push_gx_draw(prim, fmt, vtxCount, vertRange, &idxRange, indexCount, false);
+     }
+   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
+     auto label = reader.read_string();
+@@ -2505,6 +2610,8 @@ void handle_aurora(ByteReader& reader) noexcept {
+ void clear_draw_cache() noexcept {
+   sDrawCache.bindGeneration = 0;
+   sDrawCache.uniformRange = {};
++  sDrawCache.blockValid = false;
++  sDrawCache.curTailValid = false;
+   sDrawCache.fogRange = {};
+   sDrawCache.hasFogRange = false;
+ }
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 35668d6..cc9fb00 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -80,7 +80,7 @@ struct DrawImmediateData {
+   u32 vtxStart = 0;
+   u32 currentPnMtx = 0;
+   u32 fogRangeBase = 0;
+-  u32 _pad = 0;
++  u32 batchCount = 0; // > 1: a batch of draws, each with its uniform block (see shader_info.hpp)
+   std::array<u32, MaxIndexAttr> arrayStart{};
+ };
+ static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
+@@ -624,6 +624,7 @@ struct ShaderInfo {
+   std::bitset<MaxTextures> sampledIndTextures;
+   std::bitset<MaxIndTexMtxs> usedIndTexMtxs;
+   u32 uniformSize = 0;
++  u32 uniformExact = 0; // the block's bytes before alignment: where the batch tail starts (rounded to 16)
+   bool usesFog : 1 = false;
+   bool lightingEnabled : 1 = false;
+   u8 lineMode : 2 = 0;
+diff --git a/lib/gx/pipeline.hpp b/lib/gx/pipeline.hpp
+index 54456ed..a0d7de0 100644
+--- a/lib/gx/pipeline.hpp
++++ b/lib/gx/pipeline.hpp
+@@ -15,6 +15,7 @@ struct DrawData {
+   uint32_t indexCount;
+   uint32_t instanceCount;
+   uint32_t dstAlpha;
++  uint32_t uniformStride = 0; // a batch's uniform blocks are this far apart (0: the ubershader's block)
+ };
+ 
+ constexpr uint32_t GXPipelineConfigVersion = 13;
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index 4586839..25069f9 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -560,7 +560,7 @@ std::string vtx_attr(const ShaderConfig& config, GXAttr attr) {
+   const auto type = config.attrs[attr].attrType;
+   if (type == GX_NONE) {
+     if (attr == GX_VA_PNMTXIDX) {
+-      return "imm.current_pnmtx";
++      return "ubuf.b_imm[0].y";
+     }
+     if (attr == GX_VA_NRM) {
+       // Default normal
+@@ -670,10 +670,10 @@ struct AttrAddress {
+   bool le;
+ };
+ 
+-// Immediates cannot contain arrays, so array_start is packed as three vec4u.
++// The draw's vertex array starts: in its uniform block's batch tail (shader_info.hpp), vec4u 1-3.
+ std::string imm_array_start(GXAttr attr) noexcept {
+   const u32 idx = attr - GX_VA_POS;
+-  return fmt::format("imm.array_start{}.{}", idx / 4, "xyzw"[idx % 4]);
++  return fmt::format("ubuf.b_imm[{}].{}", idx / 4 + 1, "xyzw"[idx % 4]);
+ }
+ 
+ auto attr_address(const AttrConfig& mapping, GXAttr attr, std::string_view vidx, u32 vtxStride, u32 dlExtra, u32 within)
+@@ -978,7 +978,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+     }
+     vidxAttr = "in_vidx"sv;
+   } else if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
+-    vtxXfrAttrsPre += "\n    let in_pnmtxidx = imm.current_pnmtx;";
++    vtxXfrAttrsPre += "\n    let in_pnmtxidx = ubuf.b_imm[0].y;";
+   }
+ 
+   // Load vertex attributes
+@@ -1543,7 +1543,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+           fmt::format("\n    // Perspective fog\n    var fogBase = ubuf.fog.a / (ubuf.fog.b - {});", fogDepth);
+     }
+     if (config.fogRangeEnabled) {
+-      fragmentFn += "\n        fogBase *= bitcast<f32>(abuf[imm.fog_range_base + u32(in.pos.x)]);";
++      fragmentFn += "\n        fogBase *= bitcast<f32>(abuf[ubuf.b_imm[0].z + u32(in.pos.x)]);";
+     }
+     fragmentFn += "\n    var fogF = clamp(fogBase - ubuf.fog.c, 0.0, 1.0);";
+     switch (config.fogType) {
+@@ -1687,6 +1687,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+     }
+   }
+ 
++  // Draw batches (shader_info.hpp): the batch tail ends the uniform block; the draw's index
++  // goes from the vertex to the fragment shader
++  uniBufAttrs += "\n    b_imm: array<vec4u, 4>,";
++  vtxOutAttrs += fmt::format("\n    @location({}) @interpolate(flat, either) bidx: u32,", vtxOutIdx++);
+   auto shaderSource =
+       fmt::format(R"""(
+ {12}
+@@ -1696,7 +1700,7 @@ struct Immediate {{
+     vtx_start: u32,
+     current_pnmtx: u32,
+     fog_range_base: u32,
+-    _pad: u32,
++    batch_count: u32,
+     array_start0: vec4u,
+     array_start1: vec4u,
+     array_start2: vec4u,
+@@ -1712,7 +1716,8 @@ var<storage, read> vbuf: array<u32>;
+ @group(0) @binding(1)
+ var<storage, read> abuf: array<u32>;
+ @group(1) @binding(0)
+-var<uniform> ubuf: Uniform;{1}
++var<uniform> ubuf: array<Uniform, {13}>;{1}
++var<private> bidx: u32;
+ 
+ struct VertexOutput {{
+     @builtin(position) pos: vec4f,{2}
+@@ -1722,17 +1727,35 @@ struct VertexOutput {{
+ fn vs_main(
+     @builtin(vertex_index) vidx: u32{3}
+ ) -> VertexOutput {{
+-    var out: VertexOutput;{7}{4}
++    var out: VertexOutput;
++    bidx = 0u;
++    if (imm.batch_count > 1u) {{
++        // the last draw of the batch starting at or before this vertex
++        for (var bstep = {14}u; bstep > 0u; bstep = bstep >> 1u) {{
++            let mid = bidx + bstep;
++            if (mid < imm.batch_count && ubuf[mid].b_imm[0].x <= vidx) {{
++                bidx = mid;
++            }}
++        }}
++    }}
++    out.bidx = bidx;{7}{4}
+     return out;
+ }}
+ 
+ {9}
+ @fragment
+-fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
++fn fs_main(in: VertexOutput) -> {10} {{
++    bidx = in.bidx;{6}{5}{11}
+ }}
+ )""",
+                   uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn, fragmentFnPre,
+-                  vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn, WgslHelpers);
++                  vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn, WgslHelpers,
++                  batch_capacity(info.uniformExact), batch_search_step(batch_capacity(info.uniformExact)));
++  // Every uniform read is the draw's own block
++  for (size_t at = shaderSource.find("ubuf."); at != std::string::npos; at = shaderSource.find("ubuf.", at)) {
++    shaderSource.replace(at, 5, "ubuf[bidx].");
++    at += 11;
++  }
+   if (dstAlphaMode == DstAlphaMode::DualSource) {
+     shaderSource.insert(0, "enable dual_source_blending;\n");
+   }
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 758c29d..f295906 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -416,6 +416,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
+     info.uniformSize += MaxIndTexMtxs * sizeof(Mat2x4<float>);
+   }
+   info.uniformSize += info.sampledTextures.count() * sizeof(Vec4<float>);
++  info.uniformExact = info.uniformSize;
+   info.uniformSize = gfx::align_uniform(info.uniformSize);
+   if (info.uniformSize > MaxUniformSize) {
+     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
+@@ -644,6 +645,16 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+   }
+ }
+ 
++void fill_gx_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
++  fill_uniform(buf, info);
++  // (the batch tail goes where the shader expects it only if the sizes agree)
++  static bool warned = false;
++  if (!warned && buf.size() != info.uniformExact) {
++    warned = true;
++    Log.error("GX uniform block of {} bytes, the shader's is {}", buf.size(), info.uniformExact);
++  }
++}
++
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+   ZoneScoped;
+   static ByteBuffer buf;
+diff --git a/lib/gx/shader_info.hpp b/lib/gx/shader_info.hpp
+index 7cc9726..d41ad2b 100644
+--- a/lib/gx/shader_info.hpp
++++ b/lib/gx/shader_info.hpp
+@@ -6,5 +6,32 @@ namespace aurora::gx {
+ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept;
+ void validate_shader_config(const ShaderConfig& config, const ShaderInfo& info, u32 numTexGens) noexcept;
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept;
++void fill_gx_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept; // the block without its batch tail
++
++// Draw batches: consecutive draws with the same pipeline and textures go to the GPU as one draw.
++// Each draw of a batch has its own uniform block, the blocks back to back (an array in the
++// shader); after each block's own data, at a 16-byte boundary, a tail of 4 vec4u: the draw's first
++// vertex in the batch, its current position matrix, its fog range base and the starts of its
++// vertex arrays (what the immediates carry for a single draw). The vertex shader finds its draw by
++// the first vertices; the fragment shader gets the draw's index from it.
++constexpr u32 MaxDrawBatch = 16;
++constexpr u32 DrawBatchTailSize = 64;
++constexpr u32 batch_tail_offset(u32 uniformExact) noexcept { return (uniformExact + 15u) & ~15u; }
++constexpr u32 batch_uniform_stride(u32 uniformExact) noexcept {
++  return batch_tail_offset(uniformExact) + DrawBatchTailSize;
++}
++// The binary search's first step: the largest power of two below the batch capacity
++constexpr u32 batch_search_step(u32 capacity) noexcept {
++  u32 step = 1;
++  while (step * 2 < capacity) {
++    step *= 2;
++  }
++  return capacity > 1 ? step : 0;
++}
++// Blocks in a batch (the shader's array size): within a 64 KiB uniform binding
++constexpr u32 batch_capacity(u32 uniformExact) noexcept {
++  const u32 n = 65536u / batch_uniform_stride(uniformExact);
++  return n < MaxDrawBatch ? n : MaxDrawBatch;
++}
+ u8 color_channel(GXChannelID id) noexcept;
+ }; // namespace aurora::gx
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 9931b53..dea7517 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -855,7 +855,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         .maxStorageBuffersInVertexStage = 2,
+         .maxStorageBuffersInFragmentStage = 2,
+     }};
+-    const wgpu::Limits requiredLimits{
++    wgpu::Limits requiredLimits{
+         .nextInChain = &compatibilityModeLimits,
+         // Use "best" supported limits
+         .maxTextureDimension1D = supportedLimits.maxTextureDimension1D == 0 ? WGPU_LIMIT_U32_UNDEFINED
+@@ -873,6 +873,12 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+             supportedLimits.minStorageBufferOffsetAlignment < 16 ? 16 : supportedLimits.minStorageBufferOffsetAlignment,
+         .maxImmediateSize = sizeof(gx::DrawImmediateData),
+     };
++    // Batched GX draws bind up to 16 uniform blocks at once (gx::MaxDrawBatch): ask for the
++    // adapter's uniform binding size, up to 64 KiB (compatibility mode's default is 16 KiB).
++    requiredLimits.maxUniformBufferBindingSize =
++        supportedLimits.maxUniformBufferBindingSize == 0
++            ? WGPU_LIMIT_U64_UNDEFINED
++            : std::min<uint64_t>(supportedLimits.maxUniformBufferBindingSize, 65536);
+     Log.info(
+         "Using limits:"
+         "\n  maxTextureDimension1D: {}"

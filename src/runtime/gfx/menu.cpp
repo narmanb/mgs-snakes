@@ -1872,6 +1872,9 @@ void hdrTick() {
 }
 
 #ifdef __ANDROID__
+enum class DrawBatch { On, Off, Count };
+DrawBatch s_drawBatch = DrawBatch::On;
+const char* drawBatchName(DrawBatch b) { return b == DrawBatch::On ? "On" : "Off"; }
 enum class GpuTest { Off, SkipSmall, SkipBig, Count };
 GpuTest s_gpuTest = GpuTest::Off;
 const char* gpuTestName(GpuTest t) {
@@ -1903,6 +1906,10 @@ void pageDisplay(settings::Settings& s) {
                 "A TEST, NOT A SETTING: skips some of the game's draws so the log shows what slows the GPU. "
                 "Parts of the picture vanish while it is on. Off again when the game restarts."))
         setGpuTest(int(s_gpuTest));
+    if (enumRow("Draw batching (test)", s_drawBatch, drawBatchName,
+                "Sends runs of the game's draws to the GPU together (fewer GPU draws). On by default; off is for "
+                "comparing. Back on when the game restarts."))
+        setDrawBatching(s_drawBatch == DrawBatch::On);
 #endif
     {
         // MSAA: Aurora sets it up when it starts (WebGPU has 1 or 4 samples only)

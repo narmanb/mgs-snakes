@@ -26,10 +26,12 @@ struct PerfCounters {
     u64 efbCopies = 0, xfbCopies = 0, xfbReads = 0, xfbReadTb = 0;
     u32 gxWakes = 0, pipelines = 0, queued = 0, skipped = 0, uber = 0;
     u64 bridgeCpuNs = 0;  // the bridge thread's CPU time (0: commands translated on the game thread)
+    u64 gpuDraws = 0;     // draws Aurora sent the GPU (after merging and batching), all frames
 };
 PerfCounters perfCounters();
 void logPerfWindow(const PerfCounters& start, double frames);
 void setGpuTest(int mode);  // the menu's GPU load test (Aurora skips some draws); 0 off
+void setDrawBatching(bool on);  // the menu's draw batching test (Aurora's batches of draws; on by default)
 #endif
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)
